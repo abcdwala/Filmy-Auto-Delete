@@ -1,3 +1,4 @@
+
 import os
 import re
 import html
@@ -48,7 +49,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("AllInOneForwardBot")
+logger = logging.getLogger("SyncForwardPro")
 
 # ================= ENV VARIABLES =================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -89,6 +90,7 @@ TG_USERBOT: TelegramClient | None = None
 USERBOT_ACTIVE = False
 LAST_ADMIN_LOG_ID: dict[int, int] = {}
 DELETE_SEMAPHORE = asyncio.Semaphore(6)
+BOT_APP_REF = None
 
 QUALITY_PRESETS = [
     "all", "360p", "480p", "720p", "1080p",
@@ -107,6 +109,7 @@ def default_config() -> dict:
             "copy_mode": True,
             "same_to_same": True,
             "duplicate_filter": False,
+            "sync_notify": True,
             "log_channel_id": 0,
             "global_footer": "",
             "global_blacklist": [],
@@ -131,6 +134,9 @@ def make_target_dict(chat_id: int, title: str) -> dict:
         "enabled": True,
         "qualities": ["all"],
         "media_types": ["all"],
+        "source_dbs": [],
+        "min_size_mb": 0,
+        "delay_sec": 0,
         "blacklist": [],
         "whitelist": [],
         "caption_mode": "same",
@@ -213,7 +219,7 @@ async def init_db_and_load():
             async for mdoc in cursor:
                 k = mdoc.pop("_id")
                 index_mapping_in_ram(k, mdoc)
-            logger.info(f"MongoDB connected! Targets: {len(CONFIG['targets'])}, Mapped Posts: {len(POST_MAP)}")
+            logger.info(f"MongoDB ready! Targets: {len(CONFIG['targets'])}, Mapped: {len(POST_MAP)}")
         except Exception as e:
             logger.warning(f"MongoDB fallback to JSON: {e}")
             CONFIG_COLL = None
@@ -332,37 +338,63 @@ def format_uptime() -> str:
     return f"{h}h {m}m"
 
 
-def get_media_type_and_uid(msg) -> tuple[str, str]:
+def format_size(size_bytes: int) -> str:
+    if not size_bytes:
+        return ""
+    mb = size_bytes / (1024 * 1024)
+    if mb >= 1024:
+        return f"{mb / 1024:.2f} GB"
+    return f"{mb:.1f} MB"
+
+
+def extract_post_meta(msg) -> dict:
+    media_type, file_uid, filename, size_bytes = "other", "", "", 0
     if msg.video:
-        return "video", msg.video.file_unique_id
-    if msg.document:
-        return "document", msg.document.file_unique_id
-    if msg.photo:
-        return "photo", msg.photo[-1].file_unique_id
-    if msg.audio:
-        return "audio", msg.audio.file_unique_id
-    if msg.animation:
-        return "document", msg.animation.file_unique_id
-    if msg.voice:
-        return "audio", msg.voice.file_unique_id
-    if msg.text:
-        return "text", ""
-    return "other", ""
+        media_type = "video"
+        file_uid = msg.video.file_unique_id
+        filename = msg.video.file_name or ""
+        size_bytes = msg.video.file_size or 0
+    elif msg.document:
+        media_type = "document"
+        file_uid = msg.document.file_unique_id
+        filename = msg.document.file_name or ""
+        size_bytes = msg.document.file_size or 0
+    elif msg.photo:
+        media_type = "photo"
+        file_uid = msg.photo[-1].file_unique_id
+        size_bytes = msg.photo[-1].file_size or 0
+    elif msg.audio:
+        media_type = "audio"
+        file_uid = msg.audio.file_unique_id
+        filename = msg.audio.file_name or ""
+        size_bytes = msg.audio.file_size or 0
+    elif msg.animation:
+        media_type = "document"
+        file_uid = msg.animation.file_unique_id
+        filename = msg.animation.file_name or ""
+        size_bytes = msg.animation.file_size or 0
+    elif msg.voice:
+        media_type = "audio"
+        file_uid = msg.voice.file_unique_id
+        size_bytes = msg.voice.file_size or 0
+    elif msg.text:
+        media_type = "text"
 
+    raw_txt = msg.text if media_type == "text" else (msg.caption or "")
+    searchable = f"{raw_txt} {filename}".strip()
+    q_match = re.search(r"\b(2160p|4k|1080p|720p|480p|360p|hevc|hdrip|web-dl)\b", searchable, re.IGNORECASE)
+    detected_q = q_match.group(1).upper() if q_match else ""
 
-def get_searchable_text(msg) -> str:
-    parts = []
-    if msg.text:
-        parts.append(msg.text)
-    if msg.caption:
-        parts.append(msg.caption)
-    if msg.document and msg.document.file_name:
-        parts.append(msg.document.file_name)
-    if msg.video and msg.video.file_name:
-        parts.append(msg.video.file_name)
-    if msg.audio and msg.audio.file_name:
-        parts.append(msg.audio.file_name)
-    return " ".join(parts)
+    return {
+        "media_type": media_type,
+        "file_uid": file_uid,
+        "filename": filename,
+        "size_bytes": size_bytes,
+        "size_str": format_size(size_bytes),
+        "raw_text": raw_txt,
+        "searchable": searchable,
+        "quality": detected_q,
+    }
 
 
 def match_quality(text: str, qualities: list[str]) -> bool:
@@ -384,8 +416,33 @@ def contains_any_keyword(text: str, keywords: list[str]) -> bool:
     return any(kw.lower() in low for kw in keywords)
 
 
-def build_custom_html(raw_text: str, tcfg: dict, gcfg: dict) -> str:
-    body = raw_text or ""
+def apply_placeholders(template: str, meta: dict, body: str) -> str:
+    out = template
+    out = out.replace("{filename}", html.escape(meta.get("filename") or "Media File"))
+    out = out.replace("{size}", html.escape(meta.get("size_str") or "Unknown"))
+    out = out.replace("{quality}", html.escape(meta.get("quality") or "HD"))
+    out = out.replace("{caption}", html.escape(body or ""))
+    return out
+
+
+def build_formatted_html(meta: dict, tcfg: dict, gcfg: dict) -> str:
+    cap_mode = tcfg.get("caption_mode", "same")
+    footer = tcfg.get("footer", "").strip() or gcfg.get("global_footer", "").strip()
+
+    if cap_mode == "clean":
+        raw_first = meta.get("raw_text", "").splitlines()[0] if meta.get("raw_text") else "Media File"
+        fname = html.escape(meta.get("filename") or raw_first)
+        lines = [f"🎬 <b>{fname}</b>"]
+        if meta.get("size_str"):
+            lines.append(f"📦 <b>Size:</b> <code>{meta['size_str']}</code>")
+        if meta.get("quality"):
+            lines.append(f"🎞️ <b>Quality:</b> <code>{meta['quality']}</code>")
+        if footer:
+            lines.append("")
+            lines.append(apply_placeholders(footer, meta, ""))
+        return "\n".join(lines)
+
+    body = meta.get("raw_text", "") or ""
     if body and tcfg.get("strip_links"):
         body = re.sub(r"https?://\S+|t\.me/\S+|@\w+", "", body)
         body = re.sub(r"\n{3,}", "\n\n", body).strip()
@@ -394,9 +451,13 @@ def build_custom_html(raw_text: str, tcfg: dict, gcfg: dict) -> str:
         if body and old_w:
             body = re.sub(re.escape(old_w), new_w, body, flags=re.IGNORECASE)
 
-    safe_body = html.escape(body) if body else ""
     header = tcfg.get("header", "").strip()
-    footer = tcfg.get("footer", "").strip() or gcfg.get("global_footer", "").strip()
+    if header:
+        header = apply_placeholders(header, meta, body)
+    if footer:
+        footer = apply_placeholders(footer, meta, body)
+
+    safe_body = html.escape(body) if body else ""
     parts = [p for p in (header, safe_body, footer) if p]
     return "\n\n".join(parts)
 
@@ -435,6 +496,24 @@ async def clear_pending_state(uid: int):
             await st["client"].disconnect()
         except Exception:
             pass
+
+
+async def safe_edit(query, text: str, markup=None):
+    try:
+        await query.edit_message_text(
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+    except BadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return
+        raise
+
+
+def cancel_kb(back_cb: str = "m:main") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel & Back", callback_data=back_cb)]])
 
 
 # ================= DELETE ENGINE =================
@@ -500,13 +579,32 @@ async def sync_deleted_ids_from_db(bot, db_chat_id: int, deleted_ids: list[int])
     if not deleted_ids:
         return
     total_ok = 0
+    matched_posts = 0
     for mid in deleted_ids:
         ok, _, total = await delete_by_db_key(bot, f"{db_chat_id}:{mid}", include_db=False)
-        total_ok += ok
         if total > 0:
+            matched_posts += 1
+            total_ok += ok
             await asyncio.sleep(0.15)
+
     if total_ok > 0:
-        logger.info(f"Auto Sync-Delete: Removed {total_ok} target messages from DB {db_chat_id}")
+        logger.info(f"Auto Sync-Delete: Removed {total_ok} target copies for DB {db_chat_id}")
+        if CONFIG["settings"].get("sync_notify", True):
+            notify_chat = CONFIG["settings"].get("log_channel_id") or OWNER_ID
+            if notify_chat:
+                db_name = CONFIG["db_channels"].get(str(db_chat_id), {}).get("title", str(db_chat_id))
+                try:
+                    await bot.send_message(
+                        chat_id=notify_chat,
+                        text=(
+                            f"🗑️ <b>Auto DB-Delete Sync</b>\n"
+                            f"DB <b>{html.escape(db_name)}</b> se <b>{matched_posts}</b> post delete hui ➔ "
+                            f"Targets se <b>{total_ok}</b> copies auto-delete kar di gayin!"
+                        ),
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
 
 
 # ================= USERBOT NATIVE DELETE WATCHER =================
@@ -526,7 +624,6 @@ async def start_userbot_watcher(ptb_bot):
     sess = STRING_SESSION or CONFIG["settings"].get("string_session", "")
 
     if not (aid and ahash and sess):
-        logger.info("Userbot not logged in yet. Use /login in bot DM.")
         return
 
     try:
@@ -599,8 +696,8 @@ async def send_single_item(bot, item: dict, tcfg: dict):
     tid = tcfg["id"]
     from_chat_id = item["from_chat_id"]
     message_id = item["message_id"]
-    media_type = item["media_type"]
-    raw_text = item["raw_text"]
+    meta = item["meta"]
+    media_type = meta["media_type"]
 
     copy_mode = CONFIG["settings"].get("copy_mode", True)
     global_same = CONFIG["settings"].get("same_to_same", True)
@@ -633,9 +730,9 @@ async def send_single_item(bot, item: dict, tcfg: dict):
             chat_id=tid, from_chat_id=from_chat_id, message_id=message_id, caption="", reply_markup=reply_markup
         )
 
-    final_html = build_custom_html(raw_text, tcfg, CONFIG["settings"])
+    final_html = build_formatted_html(meta, tcfg, CONFIG["settings"])
     if media_type == "text":
-        txt_send = final_html[:4096] or raw_text[:4096] or "‎"
+        txt_send = final_html[:4096] or meta["raw_text"][:4096] or "‎"
         try:
             return await bot.send_message(
                 chat_id=tid, text=txt_send, parse_mode=ParseMode.HTML,
@@ -718,7 +815,10 @@ async def target_worker_loop(bot, tid_str: str):
             tcfg = CONFIG["targets"].get(tid_str)
             if tcfg and tcfg.get("enabled", True):
                 await deliver_with_retries(bot, item, tcfg, tid_str)
-                if not queue.empty():
+                delay = tcfg.get("delay_sec", 0)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                elif not queue.empty():
                     await asyncio.sleep(0.35)
         except asyncio.CancelledError:
             break
@@ -738,25 +838,22 @@ def ensure_target_worker(bot, tid_str: str) -> asyncio.Queue:
 
 
 def enqueue_matching_targets(bot, msg, override_db_chat_id: int | None = None, override_db_msg_id: int | None = None) -> int:
-    searchable = get_searchable_text(msg)
+    meta = extract_post_meta(msg)
+    searchable = meta["searchable"]
     if contains_any_keyword(searchable, CONFIG["settings"].get("global_blacklist", [])):
         CONFIG["stats"]["skipped"] += 1
         return 0
 
-    media_type, file_uid = get_media_type_and_uid(msg)
-    raw_txt = msg.text if media_type == "text" else (msg.caption or "")
-    preview = (searchable.strip() or f"[{media_type.upper()}]")[:45]
-
     src_chat_id = override_db_chat_id or msg.chat_id
     src_msg_id = override_db_msg_id or msg.message_id
     db_key = f"{src_chat_id}:{src_msg_id}"
+    preview = (searchable.strip() or f"[{meta['media_type'].upper()}]")[:45]
 
     item = {
         "db_key": db_key,
         "from_chat_id": src_chat_id,
         "message_id": src_msg_id,
-        "media_type": media_type,
-        "raw_text": raw_txt,
+        "meta": meta,
         "preview": preview,
         "album_id": str(msg.media_group_id or ""),
     }
@@ -767,22 +864,33 @@ def enqueue_matching_targets(bot, msg, override_db_chat_id: int | None = None, o
     for tid_str, tcfg in list(CONFIG["targets"].items()):
         if not tcfg.get("enabled", True):
             continue
+
+        src_dbs = tcfg.get("source_dbs", [])
+        if src_dbs and src_chat_id not in src_dbs:
+            continue
+
         if not match_quality(searchable, tcfg.get("qualities", ["all"])):
             continue
+
         mtypes = tcfg.get("media_types", ["all"])
-        if "all" not in mtypes and media_type not in mtypes:
+        if "all" not in mtypes and meta["media_type"] not in mtypes:
             continue
+
+        min_mb = tcfg.get("min_size_mb", 0)
+        if min_mb > 0 and meta["size_bytes"] > 0 and meta["size_bytes"] < (min_mb * 1024 * 1024):
+            continue
+
         if contains_any_keyword(searchable, tcfg.get("blacklist", [])):
             continue
         wl = tcfg.get("whitelist", [])
         if wl and not contains_any_keyword(searchable, wl):
             continue
 
-        if dup_filter and file_uid:
+        if dup_filter and meta["file_uid"]:
             seen_list = SEEN_FILES.setdefault(tid_str, [])
-            if file_uid in seen_list:
+            if meta["file_uid"] in seen_list:
                 continue
-            seen_list.append(file_uid)
+            seen_list.append(meta["file_uid"])
             if len(seen_list) > 5000:
                 seen_list.pop(0)
 
@@ -893,14 +1001,14 @@ async def run_batch_job(bot, user_id: int, status_mid: int, db_id: int, start_id
                 await asyncio.sleep(0.35)
             else:
                 db_key = f"{db_id}:{mid}"
+                dummy_meta = {"media_type": "other", "raw_text": "", "filename": "", "size_bytes": 0, "size_str": "", "quality": ""}
                 for tid_str, _ in all_targets:
                     q = ensure_target_worker(bot, tid_str)
                     q.put_nowait({
                         "db_key": db_key,
                         "from_chat_id": db_id,
                         "message_id": mid,
-                        "media_type": "other",
-                        "raw_text": "",
+                        "meta": dummy_meta,
                         "preview": f"Batch #{mid}",
                         "album_id": "",
                     })
@@ -936,7 +1044,7 @@ async def run_batch_job(bot, user_id: int, status_mid: int, db_id: int, start_id
     )
 
 
-# ================= UI BUILDERS =================
+# ================= PREMIUM 2-LAYER UI BUILDERS =================
 
 def build_main_menu() -> tuple[str, InlineKeyboardMarkup]:
     paused = CONFIG.get("paused", False)
@@ -945,21 +1053,29 @@ def build_main_menu() -> tuple[str, InlineKeyboardMarkup]:
     st = CONFIG.get("stats", {})
     same_mode = CONFIG["settings"].get("same_to_same", True)
 
-    watcher_txt = "🟢 ON" if USERBOT_ACTIVE else "🟡 OFF (Use /login)"
-    mongo_txt = "☁️ MongoDB" if MAP_COLL is not None else "💾 Local JSON"
+    sync_txt = "🟢 AUTO-SYNC ON" if USERBOT_ACTIVE else "🟡 MANUAL ONLY"
+    cloud_txt = "☁️ Cloud" if MAP_COLL is not None else "💾 Local"
+    q_len = total_queued_items()
+
+    hint = ""
+    if not dbs:
+        hint = "\n\n👉 <i>Shuru karne ke liye <b>📥 DB Channels</b> me apna main channel jodein!</i>"
+    elif not tgts:
+        hint = "\n\n👉 <i>Ab <b>📤 Targets</b> me wo channels/groups jodein jahan post bhejni hai!</i>"
 
     text = (
-        f"🚀 <b>ALL-IN-ONE FORWARD & SYNC-DELETE BOT</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"• Status: <b>{'🔴 PAUSED' if paused else '🟢 RUNNING'}</b> | "
-        f"DB Delete Sync: <b>{watcher_txt}</b>\n"
-        f"• Caption: <b>{'🔒 Same-to-Same' if same_mode else '✏️ Custom Edit'}</b> | {mongo_txt}\n"
-        f"• DB Channels: <b>{len(dbs)}</b> | Targets: <b>{len(tgts)}</b>\n"
-        f"• ⏳ Queue: <b>{total_queued_items()}</b> | Tracked: <b>{len(POST_MAP)}</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"📊 Sent: <code>{st.get('forwarded', 0)}</code> | "
-        f"Deleted: <code>{st.get('deleted', 0)}</code> | "
-        f"Err: <code>{st.get('errors', 0)}</code> | ⏱️ {format_uptime()}"
+        f"✦ <b>AUTO-FORWARD & SYNC-DELETE PRO</b> ✦\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"◈ <b>Status</b>        : {'🔴 PAUSED' if paused else '🟢 RUNNING'}\n"
+        f"◈ <b>Auto-Forward</b>  : 📥 {len(dbs)} DB  ➔  📤 {len(tgts)} Targets\n"
+        f"◈ <b>DB DeleteSync</b> : {sync_txt}\n"
+        f"◈ <b>Caption Mode</b>  : {'🔒 Original (No Edit)' if same_mode else '✏️ Custom Mode'}\n"
+        f"◈ <b>Live Queue</b>    : ⚡ {q_len} Pending  |  {cloud_txt}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📊 Sent: <code>{st.get('forwarded', 0)}</code>  •  "
+        f"Deleted: <code>{st.get('deleted', 0)}</code>  •  "
+        f"⏱️ {format_uptime()}"
+        f"{hint}"
     )
 
     kb = [
@@ -972,33 +1088,39 @@ def build_main_menu() -> tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton(f"📤 Targets ({len(tgts)})", callback_data="m:tgts"),
         ],
         [
-            InlineKeyboardButton("🗑️ Delete Posts", callback_data="m:delmenu"),
-            InlineKeyboardButton(f"🔒 Same-to-Same: {'ON' if same_mode else 'OFF'}", callback_data="g:same"),
+            InlineKeyboardButton("🗑️ DB Delete Sync", callback_data="m:delmenu"),
+            InlineKeyboardButton(f"🔒 Original: {'ON' if same_mode else 'OFF'}", callback_data="g:same"),
         ],
         [
-            InlineKeyboardButton("⚡ Batch Old Posts", callback_data="m:bat"),
-            InlineKeyboardButton("⚙️ More Settings", callback_data="m:glob"),
+            InlineKeyboardButton("⚡ Old Posts Batch", callback_data="m:bat"),
+            InlineKeyboardButton("🩺 Health Check", callback_data="m:health"),
         ],
         [
-            InlineKeyboardButton("👥 Admins", callback_data="m:adm"),
-            InlineKeyboardButton("💾 Backup", callback_data="bak:dl"),
+            InlineKeyboardButton("⚙️ Advanced & Help", callback_data="m:glob"),
         ],
     ]
     return text, InlineKeyboardMarkup(kb)
 
 
 def build_delete_menu() -> tuple[str, InlineKeyboardMarkup]:
+    notify_on = CONFIG["settings"].get("sync_notify", True)
     text = (
-        "🗑️ <b>DELETE FORWARDED POSTS</b>\n\n"
-        f"• <b>Native DB Delete Sync:</b> {'🟢 ON! DB me delete karte hi Targets se auto-delete hoga.' if USERBOT_ACTIVE else '🟡 OFF hai — niche Login button dabakar 1 minute me ON karein!'}\n"
-        "• <b>Forward Post:</b> Kisi bhi post ko seedha bot DM me Forward karein.\n"
-        "• <b>Edit #del:</b> DB Channel me post ko edit karke <code>#del</code> likhein."
+        "🗑️ <b>DB DELETE SYNC CENTER</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"◈ <b>Auto-Sync Status:</b> {'🟢 ON (DB me delete karte hi Targets se delete hoga)' if USERBOT_ACTIVE else '🟡 OFF (Niche button se 1 min me ON karein)'}\n\n"
+        "<b>3 Aasan Tareeke Delete Karne Ke:</b>\n"
+        "1️⃣ <b>Direct DB Delete:</b> Userbot ON hone par DB me delete dabate hi sabhi Targets se delete!\n"
+        "2️⃣ <b>Forward-to-Delete:</b> Kisi bhi post ko seedha bot DM me Forward karein ➔ 1 tap delete!\n"
+        "3️⃣ <b>#del Trick:</b> DB post edit karke <code>#del</code> likh dein."
     )
     kb = [
-        [InlineKeyboardButton("🔑 Connect Userbot (Auto DB Delete)" if not USERBOT_ACTIVE else "🔄 Re-Login Userbot", callback_data="del:login")],
-        [InlineKeyboardButton("🕒 Recent Forwarded Posts", callback_data="del:recent")],
-        [InlineKeyboardButton("💥 Bulk Delete (Range)", callback_data="del:bulk")],
-        [InlineKeyboardButton("🔙 Back", callback_data="m:main")],
+        [InlineKeyboardButton("🔑 Connect Userbot (Auto-Sync)" if not USERBOT_ACTIVE else "🔄 Re-Login Userbot", callback_data="del:login")],
+        [InlineKeyboardButton(f"🔔 Delete Alert Notification: {'ON' if notify_on else 'OFF'}", callback_data="del:notify")],
+        [
+            InlineKeyboardButton("🕒 Recent Posts", callback_data="del:recent"),
+            InlineKeyboardButton("💥 Bulk Delete", callback_data="del:bulk"),
+        ],
+        [InlineKeyboardButton("◀️ Back to Panel", callback_data="m:main")],
     ]
     return text, InlineKeyboardMarkup(kb)
 
@@ -1006,15 +1128,15 @@ def build_delete_menu() -> tuple[str, InlineKeyboardMarkup]:
 def build_recent_posts_menu() -> tuple[str, InlineKeyboardMarkup]:
     items = list(POST_MAP.items())[-8:]
     items.reverse()
-    text = "🕒 <b>RECENT FORWARDED POSTS</b>\nDelete karne ke liye tap karein:"
+    text = "🕒 <b>RECENT FORWARDED POSTS</b>\nDelete karne ke liye kisi post par tap karein:"
     kb = []
     if not items:
-        text += "\n\n<i>Koi recent record nahi hai.</i>"
+        text += "\n\n<i>Abhi tak koi recent post record nahi hai.</i>"
     for db_key, entry in items:
         cnt = len(entry.get("targets", {}))
         prev = entry.get("preview", "Post")[:24]
         kb.append([InlineKeyboardButton(f"🗑️ {prev} ({cnt} chats)", callback_data=f"del:ask:{db_key}")])
-    kb.append([InlineKeyboardButton("🔙 Back", callback_data="m:delmenu")])
+    kb.append([InlineKeyboardButton("◀️ Back", callback_data="m:delmenu")])
     return text, InlineKeyboardMarkup(kb)
 
 
@@ -1041,22 +1163,29 @@ def build_delete_confirm_card(db_key: str, entry: dict) -> tuple[str, InlineKeyb
     ]
     if len(alb_keys) > 1:
         kb.append([InlineKeyboardButton(f"🖼️ Delete Full Album ({len(alb_keys)} items)", callback_data=f"del:alb:{db_key}")])
-    kb.append([InlineKeyboardButton("❌ Cancel", callback_data="m:main")])
+    kb.append([InlineKeyboardButton("✖️ Cancel", callback_data="m:main")])
     return text, InlineKeyboardMarkup(kb)
 
 
 def build_dbs_menu() -> tuple[str, InlineKeyboardMarkup]:
     dbs = CONFIG.get("db_channels", {})
-    text = "📥 <b>DATABASE CHANNELS</b>"
+    text = (
+        "📥 <b>DATABASE CHANNELS</b>\n"
+        "In channels me jo bhi post aayegi, bot turant sabhi Targets me bhej dega.\n"
+        "Manage karne ke liye channel par tap karein:"
+    )
     kb = [[InlineKeyboardButton(f"{'🟢' if i.get('enabled', True) else '🔴'} {i.get('title', c)[:28]}", callback_data=f"db:v:{c}")] for c, i in dbs.items()]
     kb.append([InlineKeyboardButton("➕ Add DB Channel", callback_data="db:add")])
-    kb.append([InlineKeyboardButton("🔙 Back", callback_data="m:main")])
+    kb.append([InlineKeyboardButton("◀️ Back to Panel", callback_data="m:main")])
     return text, InlineKeyboardMarkup(kb)
 
 
 def build_targets_menu() -> tuple[str, InlineKeyboardMarkup]:
     tgts = CONFIG.get("targets", {})
-    text = "📤 <b>TARGET CHANNELS & GROUPS</b>"
+    text = (
+        "📤 <b>TARGET CHANNELS & GROUPS</b>\n"
+        "Settings badalne ke liye kisi bhi target par tap karein:"
+    )
     kb = []
     for tid_str, info in tgts.items():
         icon = "🟢" if info.get("enabled", True) else "🔴"
@@ -1064,52 +1193,104 @@ def build_targets_menu() -> tuple[str, InlineKeyboardMarkup]:
         q_cnt = TARGET_QUEUES[tid_str].qsize() if tid_str in TARGET_QUEUES else 0
         q_tag = f" ⏳{q_cnt}" if q_cnt > 0 else ""
         kb.append([InlineKeyboardButton(f"{icon} {info.get('title', tid_str)[:18]} [{quals}]{q_tag}", callback_data=f"t:v:{tid_str}")])
-    kb.append([InlineKeyboardButton("➕ Add Target Channel/Group", callback_data="t:add")])
-    kb.append([InlineKeyboardButton("🔙 Back", callback_data="m:main")])
+    kb.append([InlineKeyboardButton("➕ Add Target Channel / Group", callback_data="t:add")])
+    kb.append([InlineKeyboardButton("◀️ Back to Panel", callback_data="m:main")])
     return text, InlineKeyboardMarkup(kb)
 
 
 def build_target_detail_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
     t = CONFIG["targets"][tid_str]
     quals = ", ".join(q.upper() for q in t.get("qualities", ["all"]))
-    mtypes = ", ".join(m.upper() for m in t.get("media_types", ["all"]))
     cap_mode = t.get("caption_mode", "same")
-    del_stat = f"{t['auto_delete_min']}m" if t.get("auto_delete_min", 0) > 0 else "Off"
+    cap_map = {
+        "same": "🔒 Original (Same)",
+        "clean": "✨ Clean Info",
+        "custom": "✏️ Custom Edit",
+        "remove": "🚫 No Caption",
+    }
+    global_same = CONFIG["settings"].get("same_to_same", True)
+    btn_txt = t.get("button_text") or "None"
+    adv_notes = []
+    if t.get("min_size_mb", 0) > 0:
+        adv_notes.append(f">{t['min_size_mb']}MB")
+    if t.get("delay_sec", 0) > 0:
+        adv_notes.append(f"{t['delay_sec']}s gap")
+    if t.get("blacklist"):
+        adv_notes.append(f"BL:{len(t['blacklist'])}")
+    if t.get("auto_delete_min", 0) > 0:
+        adv_notes.append(f"Timer:{t['auto_delete_min']}m")
+    adv_summary = " • ".join(adv_notes) if adv_notes else "Default (All Media, Instant)"
 
     text = (
         f"🎯 <b>{html.escape(t['title'])}</b>\n"
-        f"ID: <code>{t['id']}</code> | Sent: <code>{t.get('copied_count', 0)}</code>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"• Status: <b>{'🟢 Active' if t.get('enabled', True) else '🔴 Muted'}</b>\n"
-        f"• Quality: <code>{html.escape(quals)}</code>\n"
-        f"• Media: <code>{html.escape(mtypes)}</code>\n"
-        f"• Caption: <code>{cap_mode.upper()}</code> | URL Btn: <code>{html.escape(t.get('button_text') or 'None')}</code>\n"
-        f"• Auto-Del: <code>{del_stat}</code> | Auto-Pin: <code>{'ON' if t.get('auto_pin') else 'OFF'}</code>"
+        f"ID: <code>{t['id']}</code>  •  Sent: <code>{t.get('copied_count', 0)}</code>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"◈ <b>Status</b>   : {'🟢 Active' if t.get('enabled', True) else '🔴 Muted'}\n"
+        f"◈ <b>Quality</b>  : <code>{html.escape(quals)}</code>\n"
+        f"◈ <b>Caption</b>  : <b>{cap_map.get(cap_mode, cap_mode)}</b>"
+        f"{' <i>(Global Original ON)</i>' if global_same and cap_mode != 'same' else ''}\n"
+        f"◈ <b>URL Btn</b>  : <code>{html.escape(btn_txt)}</code>\n"
+        f"◈ <b>Advanced</b> : <code>{html.escape(adv_summary)}</code>"
     )
+
     kb = [
         [
             InlineKeyboardButton("🔴 Mute" if t.get("enabled", True) else "🟢 Unmute", callback_data=f"t:tog:{tid_str}"),
-            InlineKeyboardButton("🧪 Test + Del Perm", callback_data=f"t:test:{tid_str}"),
+            InlineKeyboardButton("🧪 Test + Perm", callback_data=f"t:test:{tid_str}"),
         ],
         [
-            InlineKeyboardButton("🎞️ Quality", callback_data=f"t:q:{tid_str}"),
+            InlineKeyboardButton("🎞️ Quality Filter", callback_data=f"t:q:{tid_str}"),
+            InlineKeyboardButton("📝 Caption & Button", callback_data=f"t:c:{tid_str}"),
+        ],
+        [
+            InlineKeyboardButton("⚙️ Advanced Filters", callback_data=f"t:adv:{tid_str}"),
+            InlineKeyboardButton("👁️ Preview Post", callback_data=f"t:prev:{tid_str}"),
+        ],
+        [
+            InlineKeyboardButton("🗑️ Remove Target", callback_data=f"t:del:{tid_str}"),
+            InlineKeyboardButton("◀️ Back", callback_data="m:tgts"),
+        ],
+    ]
+    return text, InlineKeyboardMarkup(kb)
+
+
+def build_target_adv_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
+    t = CONFIG["targets"][tid_str]
+    mtypes = ", ".join(m.upper() for m in t.get("media_types", ["all"]))
+    sz = f">{t['min_size_mb']} MB" if t.get("min_size_mb", 0) > 0 else "Any"
+    sp = f"{t['delay_sec']}s" if t.get("delay_sec", 0) > 0 else "Instant"
+    ad = f"{t['auto_delete_min']}m" if t.get("auto_delete_min", 0) > 0 else "Off"
+    src = f"{len(t.get('source_dbs', []))} DBs" if t.get("source_dbs") else "All DBs"
+
+    text = (
+        f"⚙️ <b>ADVANCED FILTERS: {html.escape(t['title'])}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• Media: <code>{html.escape(mtypes)}</code> | Size: <code>{sz}</code>\n"
+        f"• Speed: <code>{sp}</code> | Source: <code>{src}</code>\n"
+        f"• Blacklist: <code>{len(t.get('blacklist', []))}</code> | Whitelist: <code>{len(t.get('whitelist', []))}</code>\n"
+        f"• Replace Rules: <code>{len(t.get('replacements', {}))}</code>\n"
+        f"• Self-Destruct Timer: <code>{ad}</code> | Pin: <code>{'ON' if t.get('auto_pin') else 'OFF'}</code>"
+    )
+    kb = [
+        [
             InlineKeyboardButton("📁 Media Types", callback_data=f"t:m:{tid_str}"),
+            InlineKeyboardButton("📦 Size Filter", callback_data=f"t:sz:{tid_str}"),
         ],
         [
-            InlineKeyboardButton("📝 Caption & Footer", callback_data=f"t:c:{tid_str}"),
-            InlineKeyboardButton("🔁 Find & Replace", callback_data=f"t:r:{tid_str}"),
-        ],
-        [
+            InlineKeyboardButton("⏱️ Speed / Delay", callback_data=f"t:sp:{tid_str}"),
             InlineKeyboardButton("🚫 Black/Whitelist", callback_data=f"t:k:{tid_str}"),
-            InlineKeyboardButton("🔘 URL Button", callback_data=f"t:b:{tid_str}"),
         ],
         [
-            InlineKeyboardButton("⏳ Auto-Delete", callback_data=f"t:ad:{tid_str}"),
-            InlineKeyboardButton(f"📌 Pin: {'ON' if t.get('auto_pin') else 'OFF'}", callback_data=f"t:pin:{tid_str}"),
+            InlineKeyboardButton("🔁 Find & Replace", callback_data=f"t:r:{tid_str}"),
+            InlineKeyboardButton("📥 Source DBs", callback_data=f"t:db:{tid_str}"),
         ],
         [
-            InlineKeyboardButton("🗑️ Delete Target", callback_data=f"t:del:{tid_str}"),
-            InlineKeyboardButton("🔙 Back", callback_data="m:tgts"),
+            InlineKeyboardButton("⏳ Self-Destruct Timer", callback_data=f"t:ad:{tid_str}"),
+            InlineKeyboardButton(f"📌 Auto-Pin: {'ON' if t.get('auto_pin') else 'OFF'}", callback_data=f"t:pin:{tid_str}"),
+        ],
+        [
+            InlineKeyboardButton("📋 Copy From Target", callback_data=f"t:cp:{tid_str}"),
+            InlineKeyboardButton("◀️ Back", callback_data=f"t:v:{tid_str}"),
         ],
     ]
     return text, InlineKeyboardMarkup(kb)
@@ -1119,7 +1300,11 @@ def build_quality_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
     t = CONFIG["targets"][tid_str]
     selected = t.get("qualities", ["all"])
     custom = [q for q in selected if q not in QUALITY_PRESETS]
-    text = f"🎞️ <b>QUALITY: {html.escape(t['title'])}</b>\nActive: <code>{html.escape(', '.join(q.upper() for q in selected))}</code>"
+    text = (
+        f"🎞️ <b>QUALITY FILTER: {html.escape(t['title'])}</b>\n"
+        f"Active: <code>{html.escape(', '.join(q.upper() for q in selected))}</code>\n\n"
+        f"<i>Tap karke qualities chunein (File name & Caption dono check hoga):</i>"
+    )
     kb, row = [], []
     for q in QUALITY_PRESETS:
         mark = "✅" if q in selected else "⬜"
@@ -1131,8 +1316,8 @@ def build_quality_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
         kb.append(row)
     if custom:
         kb.append([InlineKeyboardButton(f"✅ {cq}", callback_data=f"tqc:{tid_str}:{cq[:12]}") for cq in custom[:3]])
-    kb.append([InlineKeyboardButton("➕ Custom Keyword", callback_data=f"tqadd:{tid_str}")])
-    kb.append([InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")])
+    kb.append([InlineKeyboardButton("➕ Add Custom Keyword", callback_data=f"tqadd:{tid_str}")])
+    kb.append([InlineKeyboardButton("◀️ Back", callback_data=f"t:v:{tid_str}")])
     return text, InlineKeyboardMarkup(kb)
 
 
@@ -1140,7 +1325,7 @@ def build_media_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
     t = CONFIG["targets"][tid_str]
     selected = t.get("media_types", ["all"])
     labels = {"all": "ALL", "video": "🎬 Video", "document": "📁 File", "photo": "🖼️ Photo", "audio": "🎵 Audio", "text": "💬 Text"}
-    text = f"📁 <b>MEDIA FILTER: {html.escape(t['title'])}</b>"
+    text = f"📁 <b>MEDIA TYPE FILTER: {html.escape(t['title'])}</b>"
     kb, row = [], []
     for m in MEDIA_PRESETS:
         mark = "✅" if m in selected else "⬜"
@@ -1150,49 +1335,73 @@ def build_media_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
             row = []
     if row:
         kb.append(row)
-    kb.append([InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")])
+    kb.append([InlineKeyboardButton("◀️ Back", callback_data=f"t:adv:{tid_str}")])
     return text, InlineKeyboardMarkup(kb)
 
 
 def build_caption_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
     t = CONFIG["targets"][tid_str]
     mode = t.get("caption_mode", "same")
+    hdr = t.get("header") or "None"
+    ftr = t.get("footer") or "None"
+    btn = f"{t['button_text']} | {t['button_url']}" if t.get("button_text") else "None"
+    global_same = CONFIG["settings"].get("same_to_same", True)
+
+    warn = (
+        "\n⚠️ <i>Abhi Global 'Original Mode' ON hai — kisi bhi Custom/Clean button ko dabate hi wo auto-OFF ho jayega.</i>\n"
+        if (global_same and mode == "same")
+        else ""
+    )
+
     text = (
-        f"📝 <b>CAPTION: {html.escape(t['title'])}</b>\n"
-        f"Mode: <b>{mode.upper()}</b>\n"
-        f"• Same-to-Same: Bilkul original caption & video\n"
-        f"• Custom: Header/Footer/Replace/Strip Links\n"
-        f"• No Caption: Caption hata dega"
+        f"📝 <b>CAPTION & URL BUTTON: {html.escape(t['title'])}</b>\n"
+        f"{warn}\n"
+        f"• <b>Header:</b> <code>{html.escape(hdr[:55])}</code>\n"
+        f"• <b>Footer:</b> <code>{html.escape(ftr[:55])}</code>\n"
+        f"• <b>URL Button:</b> <code>{html.escape(btn[:60])}</code>"
     )
     kb = [
         [
-            InlineKeyboardButton(f"{'✅' if mode == 'same' else '⬜'} Same-to-Same", callback_data=f"tc:set:{tid_str}:same"),
-            InlineKeyboardButton(f"{'✅' if mode == 'custom' else '⬜'} Custom", callback_data=f"tc:set:{tid_str}:custom"),
+            InlineKeyboardButton(f"{'✅' if mode == 'same' else '⬜'} Original", callback_data=f"tc:set:{tid_str}:same"),
+            InlineKeyboardButton(f"{'✅' if mode == 'clean' else '⬜'} Clean Info", callback_data=f"tc:set:{tid_str}:clean"),
+        ],
+        [
+            InlineKeyboardButton(f"{'✅' if mode == 'custom' else '⬜'} Custom Edit", callback_data=f"tc:set:{tid_str}:custom"),
             InlineKeyboardButton(f"{'✅' if mode == 'remove' else '⬜'} No Caption", callback_data=f"tc:set:{tid_str}:remove"),
-        ]
+        ],
     ]
+    if mode in ("custom", "clean"):
+        kb.append([
+            InlineKeyboardButton("⬆️ Set Header", callback_data=f"tc:hdr:{tid_str}"),
+            InlineKeyboardButton("⬇️ Set Footer", callback_data=f"tc:ftr:{tid_str}"),
+        ])
     if mode == "custom":
         kb.append([
-            InlineKeyboardButton("⬆️ Header", callback_data=f"tc:hdr:{tid_str}"),
-            InlineKeyboardButton("⬇️ Footer", callback_data=f"tc:ftr:{tid_str}"),
-        ])
-        kb.append([
             InlineKeyboardButton(f"🔗 Strip Links: {'ON' if t.get('strip_links') else 'OFF'}", callback_data=f"tc:lnk:{tid_str}"),
-            InlineKeyboardButton("🧹 Clear", callback_data=f"tc:clr:{tid_str}"),
+            InlineKeyboardButton("🧹 Clear H/F", callback_data=f"tc:clr:{tid_str}"),
         ])
-    kb.append([InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")])
+    kb.append([
+        InlineKeyboardButton("🔘 Set URL Button", callback_data=f"tb:set:{tid_str}"),
+        InlineKeyboardButton("🗑️ Del Button", callback_data=f"tb:del:{tid_str}"),
+    ])
+    kb.append([
+        InlineKeyboardButton("👁️ Preview Post", callback_data=f"t:prev:{tid_str}"),
+        InlineKeyboardButton("◀️ Back", callback_data=f"t:v:{tid_str}"),
+    ])
     return text, InlineKeyboardMarkup(kb)
 
 
 def build_global_menu() -> tuple[str, InlineKeyboardMarkup]:
     s = CONFIG["settings"]
     text = (
-        "⚙️ <b>GLOBAL SETTINGS</b>\n\n"
-        f"• Transfer: <b>{'🛡️ Copy (No Tag)' if s.get('copy_mode', True) else '↪️ Forward'}</b>\n"
-        f"• Duplicate Filter: <b>{'🟢 ON' if s.get('duplicate_filter') else '🔴 OFF'}</b>\n"
-        f"• Log Channel: <code>{s.get('log_channel_id') or 'None'}</code>\n"
-        f"• Global Footer: <code>{html.escape((s.get('global_footer') or 'None')[:50])}</code>\n"
-        f"• Global Blacklist: <code>{len(s.get('global_blacklist', []))} words</code>"
+        "⚙️ <b>ADVANCED SETTINGS, STATS & HELP</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"◈ <b>Transfer Mode:</b> {'🛡️ Copy (No Forward Tag)' if s.get('copy_mode', True) else '↪️ Forward (With Tag)'}\n"
+        f"◈ <b>Duplicate Filter:</b> {'🟢 ON' if s.get('duplicate_filter') else '🔴 OFF'}\n"
+        f"◈ <b>Log Channel:</b> <code>{s.get('log_channel_id') or 'None'}</code>\n"
+        f"◈ <b>Global Footer:</b> <code>{html.escape((s.get('global_footer') or 'None')[:45])}</code>\n"
+        f"◈ <b>Global Blacklist:</b> <code>{len(s.get('global_blacklist', []))} words</code>\n"
+        f"◈ <b>Pending Queue:</b> <b>{total_queued_items()}</b> messages"
     )
     kb = [
         [
@@ -1205,9 +1414,72 @@ def build_global_menu() -> tuple[str, InlineKeyboardMarkup]:
         ],
         [
             InlineKeyboardButton("🚫 Global Blacklist", callback_data="g:bl"),
-            InlineKeyboardButton("🧹 Clear BL", callback_data="g:cbl"),
+            InlineKeyboardButton("🧹 Clear Global BL", callback_data="g:cbl"),
         ],
-        [InlineKeyboardButton("🔙 Back", callback_data="m:main")],
+        [
+            InlineKeyboardButton("📊 Detailed Stats", callback_data="m:stats"),
+            InlineKeyboardButton("🧹 Clear Queue", callback_data="m:clearq"),
+        ],
+        [
+            InlineKeyboardButton("👥 Manage Admins", callback_data="m:adm"),
+            InlineKeyboardButton("💾 Download Backup", callback_data="bak:dl"),
+        ],
+        [
+            InlineKeyboardButton("📖 Hindi Guide / Help", callback_data="m:guide"),
+            InlineKeyboardButton("◀️ Main Panel", callback_data="m:main"),
+        ],
+    ]
+    return text, InlineKeyboardMarkup(kb)
+
+
+def build_guide_menu(topic: str = "main") -> tuple[str, InlineKeyboardMarkup]:
+    if topic == "add":
+        text = (
+            "📥 <b>CHANNEL / GROUP KAISE JODEIN?</b>\n\n"
+            "<b>Tareeka 1 (Auto-Detect):</b>\n"
+            "Bot ko kisi bhi Channel ya Group me <b>Admin</b> banayein (Post + Delete permission ON karein). Bot khud aapko DM me button bhejega — 1 tap me add ho jayega!\n\n"
+            "<b>Tareeka 2 (Manual):</b>\n"
+            "• <b>Channel:</b> '➕ Add' dabakar channel ki koi 1 post yahan Forward karein.\n"
+            "• <b>Group:</b> Group me जाकर <code>/id</code> likhein, ID copy karein aur '➕ Add Target' me paste kar dein."
+        )
+    elif topic == "qual":
+        text = (
+            "🎞️ <b>QUALITY & FILTERS KAISE KAAM KARTE HAIN?</b>\n\n"
+            "• Har Target Channel ke andar alag filter lagta hai.\n"
+            "• <b>ALL:</b> Har quality ki post jayegi.\n"
+            "• <b>480P / 720P / 1080P:</b> Bot file ka naam aur caption dono padhta hai — jisme ye word milega sirf wahi post jayegi!\n"
+            "• <b>Advanced Filters:</b> Isme Size Filter, Speed/Delay, Media Types aur Blacklist milenge."
+        )
+    elif topic == "cap":
+        text = (
+            "📝 <b>CAPTION & SMART TAGS</b>\n\n"
+            "• <b>🔒 Original:</b> Jo video aur caption DB me daloge, bilkul wahi jayega.\n"
+            "• <b>✨ Clean Info:</b> Auto clean Filename + Size + Quality.\n"
+            "• <b>✏️ Custom Edit:</b> Header, Footer, Strip Links aur Replace rules.\n\n"
+            "<b>Smart Tags (Header/Footer me use karein):</b>\n"
+            "<code>{filename}</code> • <code>{size}</code> • <code>{quality}</code> • <code>{caption}</code>"
+        )
+    elif topic == "del":
+        text = (
+            "🗑️ <b>DB DELETE SYNC KAISE KAAM KARTA HAI?</b>\n\n"
+            "1️⃣ <b>Auto-Sync:</b> 'DB Delete Sync' me Userbot Connect karne par, jab bhi aap DB Channel me koi post normal delete karoge, wo sabhi Targets se khud delete ho jayegi!\n"
+            "2️⃣ <b>Forward-to-Delete:</b> Kisi bhi post ko seedha bot DM me Forward karo ➔ 1 tap delete!\n"
+            "3️⃣ <b>#del Trick:</b> DB Channel me post ko edit karke <code>#del</code> likho ➔ har jagah se delete!\n"
+            "4️⃣ <b>Bulk Delete:</b> Start se End link dekar ek saath 100+ posts delete karein."
+        )
+    else:
+        text = "📖 <b>BOT CHALANE KA ASAN HINDI GUIDE</b>\n\nNiche kisi bhi topic par tap karein:"
+
+    kb = [
+        [
+            InlineKeyboardButton("📥 Add Channel/Group", callback_data="help:add"),
+            InlineKeyboardButton("🎞️ Quality & Filters", callback_data="help:qual"),
+        ],
+        [
+            InlineKeyboardButton("📝 Caption & Tags", callback_data="help:cap"),
+            InlineKeyboardButton("🗑️ DB Delete Sync", callback_data="help:del"),
+        ],
+        [InlineKeyboardButton("◀️ Back", callback_data="m:glob"), InlineKeyboardButton("🏠 Main Panel", callback_data="m:main")],
     ]
     return text, InlineKeyboardMarkup(kb)
 
@@ -1223,16 +1495,16 @@ async def start_inbot_login(uid: int, reply_fn):
         await reply_fn(
             "🔑 <b>USERBOT LOGIN (Step 1/2)</b>\n\n"
             "Apna extra Telegram phone number country code ke saath bhejein\n"
-            "(Example: <code>+919876543210</code>)\n\n"
-            "<i>Cancel karne ke liye /cancel bhejein.</i>",
+            "(Example: <code>+919876543210</code>)",
             parse_mode=ParseMode.HTML,
+            reply_markup=cancel_kb("m:delmenu"),
         )
     else:
         PENDING_INPUT[uid] = {"action": "login_api_id"}
         await reply_fn(
-            "🔑 <b>USERBOT LOGIN</b>\n\n"
-            "Pehle apna <code>API_ID</code> number bhejein (my.telegram.org se mila hua):",
+            "🔑 <b>USERBOT LOGIN</b>\n\nPehle apna <code>API_ID</code> number bhejein (my.telegram.org se):",
             parse_mode=ParseMode.HTML,
+            reply_markup=cancel_kb("m:delmenu"),
         )
 
 
@@ -1327,7 +1599,7 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"🔔 <b>Naya Chat Detect Hua!</b>\n"
                     f"• Name: <b>{html.escape(chat.title or 'Unnamed')}</b>\n"
                     f"• ID: <code>{chat.id}</code>\n"
-                    f"<i>(Delete Messages permission ON rakhein)</i>"
+                    f"<i>(Post + Delete Messages permission ON rakhein)</i>"
                 ),
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup([
@@ -1335,7 +1607,7 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         InlineKeyboardButton("📥 Add DB Channel", callback_data=f"disc:db:{cid_str}"),
                         InlineKeyboardButton("📤 Add Target", callback_data=f"disc:t:{cid_str}"),
                     ],
-                    [InlineKeyboardButton("❌ Ignore", callback_data="disc:ign")],
+                    [InlineKeyboardButton("✖️ Ignore", callback_data="disc:ign")],
                 ]),
             )
         except Exception:
@@ -1348,547 +1620,871 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.from_user or not is_authorized(query.from_user.id):
         if query:
-            await query.answer("⛔ Unauthorized!", show_alert=True)
+            try:
+                await query.answer("⛔ Unauthorized!", show_alert=True)
+            except Exception:
+                pass
         return
 
-    await query.answer()
+    answered = False
+
+    async def ans(txt: str | None = None, alert: bool = False):
+        nonlocal answered
+        if not answered:
+            answered = True
+            try:
+                await query.answer(txt, show_alert=alert)
+            except Exception:
+                pass
+
     data = query.data
     uid = query.from_user.id
 
-    if data == "m:main":
-        text, mk = build_main_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
+    try:
+        if data in ("m:main", "m:dbs", "m:tgts", "m:delmenu", "m:glob", "m:adm", "m:guide", "m:stats") or data.startswith(("t:v:", "t:adv:", "t:c:", "t:q:")):
+            await clear_pending_state(uid)
 
-    if data == "m:pause":
-        CONFIG["paused"] = not CONFIG.get("paused", False)
-        await save_config()
-        text, mk = build_main_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "g:same":
-        CONFIG["settings"]["same_to_same"] = not CONFIG["settings"].get("same_to_same", True)
-        await save_config()
-        text, mk = build_main_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "m:dbs":
-        text, mk = build_dbs_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "m:tgts":
-        text, mk = build_targets_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "m:delmenu":
-        text, mk = build_delete_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "m:glob":
-        text, mk = build_global_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "bak:dl":
-        raw = json.dumps(CONFIG, indent=2, ensure_ascii=False).encode("utf-8")
-        bio = BytesIO(raw)
-        bio.name = "bot_backup.json"
-        await context.bot.send_document(chat_id=uid, document=bio, caption="💾 Backup JSON (Restore: /restore)")
-        return
-
-    if data == "m:adm":
-        if uid != OWNER_ID:
-            await query.answer("Sirf Owner admins manage kar sakta hai!", show_alert=True)
+        if data == "m:main":
+            text, mk = build_main_menu()
+            await safe_edit(query, text, mk)
             return
-        adms = "\n".join(f"• <code>{a}</code>" for a in CONFIG.get("admins", [])) or "None"
-        await query.edit_message_text(
-            f"👥 <b>BOT ADMINS</b>\n\nOwner: <code>{OWNER_ID}</code>\nExtra Admins:\n{adms}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ Add Admin", callback_data="adm:add"), InlineKeyboardButton("➖ Remove Admin", callback_data="adm:rem")],
-                [InlineKeyboardButton("🔙 Back", callback_data="m:main")],
-            ]),
-        )
-        return
 
-    if data in ("adm:add", "adm:rem"):
-        PENDING_INPUT[uid] = {"action": data}
-        await query.edit_message_text("👤 User ID bhejein (/cancel to stop):")
-        return
-
-    # --- Delete Actions ---
-    if data == "del:login":
-        if uid != OWNER_ID:
-            await query.answer("Sirf Owner login kar sakta hai!", show_alert=True)
-            return
-        await start_inbot_login(uid, query.edit_message_text)
-        return
-
-    if data == "del:recent":
-        text, mk = build_recent_posts_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "del:bulk":
-        PENDING_INPUT[uid] = {"action": "bulk_del_start"}
-        await query.edit_message_text("💥 <b>BULK DELETE (Step 1/2):</b> DB Channel ki <b>Start Post</b> link bhejein ya Forward karein:", parse_mode=ParseMode.HTML)
-        return
-
-    if data.startswith("del:ask:"):
-        db_key = data.split(":", 2)[2]
-        entry = POST_MAP.get(db_key)
-        if not entry:
-            await query.edit_message_text("❌ Record nahi mila.")
-            return
-        text, mk = build_delete_confirm_card(db_key, entry)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("del:t:") or data.startswith("del:all:"):
-        parts = data.split(":", 2)
-        include_db = (parts[1] == "all")
-        db_key = parts[2]
-        await query.edit_message_text("⏳ Delete ho raha hai...")
-        ok, fail, total = await delete_by_db_key(context.bot, db_key, include_db=include_db)
-        await query.edit_message_text(
-            f"✅ <b>Deleted {ok}/{total}!</b> (Failed/Old: {fail})",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Panel", callback_data="m:main")]]),
-        )
-        return
-
-    if data.startswith("del:alb:"):
-        db_key = data.split(":", 2)[2]
-        entry = POST_MAP.get(db_key)
-        alb_id = entry.get("album_id", "") if entry else ""
-        alb_keys = list(ALBUM_MAP.get(alb_id, [db_key]))
-        await query.edit_message_text(f"⏳ Album ({len(alb_keys)} items) delete ho raha hai...")
-        ok_tot, att_tot = 0, 0
-        for ak in alb_keys:
-            o, _, t = await delete_by_db_key(context.bot, ak, include_db=True)
-            ok_tot += o
-            att_tot += t
-        await query.edit_message_text(
-            f"✅ <b>Album Deleted ({ok_tot}/{att_tot})!</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Panel", callback_data="m:main")]]),
-        )
-        return
-
-    if data.startswith("bdel:"):
-        _, mode, db_id_s, s_id_s, e_id_s = data.split(":")
-        await query.edit_message_text("⏳ Bulk delete shuru...")
-        asyncio.create_task(run_bulk_delete_job(context.bot, uid, query.message.message_id, int(db_id_s), int(s_id_s), int(e_id_s), mode == "all"))
-        return
-
-    # --- Auto-Discovered ---
-    if data.startswith("disc:"):
-        parts = data.split(":")
-        if parts[1] == "ign":
-            await query.edit_message_text("❌ Ignored.")
-            return
-        cid_str = parts[2]
-        cid = int(cid_str)
-        title = DISCOVERED_CHATS.get(cid_str, cid_str)
-        if parts[1] == "db":
-            CONFIG["db_channels"][cid_str] = {"id": cid, "title": title, "enabled": True}
+        if data == "m:pause":
+            CONFIG["paused"] = not CONFIG.get("paused", False)
             await save_config()
-            await query.edit_message_text(f"✅ <b>{html.escape(title)}</b> DB Channel add ho gaya! /panel", parse_mode=ParseMode.HTML)
-        elif parts[1] == "t":
-            CONFIG["targets"][cid_str] = make_target_dict(cid, title)
+            await ans("🔴 Bot Paused!" if CONFIG["paused"] else "🟢 Bot Resumed!")
+            text, mk = build_main_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "g:same":
+            CONFIG["settings"]["same_to_same"] = not CONFIG["settings"].get("same_to_same", True)
             await save_config()
-            text, mk = build_target_detail_menu(cid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
+            await ans("🔒 Original Mode ON (No Caption Edits)" if CONFIG["settings"]["same_to_same"] else "✏️ Custom Caption Mode Enabled")
+            text, mk = build_main_menu()
+            await safe_edit(query, text, mk)
+            return
 
-    # --- DB Channels ---
-    if data == "db:add":
-        PENDING_INPUT[uid] = {"action": "add_db"}
-        await query.edit_message_text("📥 DB Channel ki koi 1 post Forward karein (ya ID bhejein):")
-        return
+        if data == "m:dbs":
+            text, mk = build_dbs_menu()
+            await safe_edit(query, text, mk)
+            return
 
-    if data.startswith("db:v:"):
-        cid_str = data.split(":", 2)[2]
-        db = CONFIG["db_channels"].get(cid_str)
-        if db:
-            await query.edit_message_text(
-                f"📥 <b>{html.escape(db['title'])}</b>\nID: <code>{db['id']}</code>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🔴 Mute" if db.get("enabled", True) else "🟢 Unmute", callback_data=f"db:tog:{cid_str}"),
-                     InlineKeyboardButton("🗑️ Remove", callback_data=f"db:del:{cid_str}")],
-                    [InlineKeyboardButton("🔙 Back", callback_data="m:dbs")],
+        if data == "m:tgts":
+            text, mk = build_targets_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "m:delmenu":
+            text, mk = build_delete_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "m:glob":
+            text, mk = build_global_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "m:guide":
+            text, mk = build_guide_menu("main")
+            await safe_edit(query, text, mk)
+            return
+
+        if data.startswith("help:"):
+            topic = data.split(":", 1)[1]
+            text, mk = build_guide_menu(topic)
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "m:stats":
+            st = CONFIG.get("stats", {})
+            lines = [
+                "📊 <b>DETAILED BOT STATISTICS</b>",
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+                f"• Uptime: <code>{format_uptime()}</code>",
+                f"• Total Forwarded: <code>{st.get('forwarded', 0)}</code>",
+                f"• Total Deleted: <code>{st.get('deleted', 0)}</code>",
+                f"• Total Skipped: <code>{st.get('skipped', 0)}</code>",
+                f"• Errors: <code>{st.get('errors', 0)}</code>",
+                f"• Tracked For Delete: <code>{len(POST_MAP)}</code>",
+                "",
+                "<b>Per-Target Breakdown:</b>",
+            ]
+            for tid_str, t in CONFIG.get("targets", {}).items():
+                qsz = TARGET_QUEUES[tid_str].qsize() if tid_str in TARGET_QUEUES else 0
+                lines.append(f"• {html.escape(t['title'][:22])}: <b>{t.get('copied_count', 0)}</b> sent (Q: {qsz})")
+            await safe_edit(query, "\n".join(lines), InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data="m:glob")]]))
+            return
+
+        if data == "m:clearq":
+            cleared = 0
+            for q in TARGET_QUEUES.values():
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                        q.task_done()
+                        cleared += 1
+                    except Exception:
+                        break
+            await ans(f"🧹 Cleared {cleared} queued posts!", alert=True)
+            text, mk = build_global_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "m:health":
+            await ans("🩺 Checking permissions...")
+            await safe_edit(query, "🩺 <b>System Health Check chal raha hai...</b>")
+            lines = [
+                "🩺 <b>SYSTEM HEALTH REPORT</b>",
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+                f"• Cloud DB (MongoDB): {'🟢 Connected' if MAP_COLL is not None else '🟡 Not Set (Local JSON)'}",
+                f"• DB Delete Auto-Sync: {'🟢 Connected' if USERBOT_ACTIVE else '🟡 Inactive (/login karein)'}",
+                "",
+                "<b>Database Channels:</b>",
+            ]
+            bot_id = context.bot.id
+            for cid_str, db in CONFIG.get("db_channels", {}).items():
+                try:
+                    cm = await context.bot.get_chat_member(int(cid_str), bot_id)
+                    ok_admin = cm.status == "administrator"
+                    del_p = getattr(cm, "can_delete_messages", None)
+                    lines.append(f"• {html.escape(db['title'][:20])}: {'🟢 Admin' if ok_admin else '🔴 Not Admin'} | Del: {'✅' if del_p is not False else '❌'}")
+                except Exception as e:
+                    lines.append(f"• {html.escape(db['title'][:20])}: 🔴 Error ({str(e)[:25]})")
+
+            lines.append("\n<b>Target Channels & Groups:</b>")
+            for tid_str, t in CONFIG.get("targets", {}).items():
+                try:
+                    cm = await context.bot.get_chat_member(int(tid_str), bot_id)
+                    ok_admin = cm.status == "administrator"
+                    post_p = getattr(cm, "can_post_messages", None)
+                    del_p = getattr(cm, "can_delete_messages", None)
+                    lines.append(
+                        f"• {html.escape(t['title'][:18])}: {'🟢' if ok_admin else '🔴'} "
+                        f"Post {'✅' if post_p is not False else '❌'} | Del {'✅' if del_p is not False else '❌'}"
+                    )
+                except Exception as e:
+                    lines.append(f"• {html.escape(t['title'][:18])}: 🔴 Error ({str(e)[:25]})")
+
+            await safe_edit(
+                query,
+                "\n".join(lines),
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄 Re-Check", callback_data="m:health"), InlineKeyboardButton("🏠 Main Panel", callback_data="m:main")]
                 ]),
             )
-        return
-
-    if data.startswith("db:tog:"):
-        cid_str = data.split(":", 2)[2]
-        if cid_str in CONFIG["db_channels"]:
-            CONFIG["db_channels"][cid_str]["enabled"] = not CONFIG["db_channels"][cid_str].get("enabled", True)
-            await save_config()
-        text, mk = build_dbs_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("db:del:"):
-        cid_str = data.split(":", 2)[2]
-        CONFIG["db_channels"].pop(cid_str, None)
-        await save_config()
-        text, mk = build_dbs_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    # --- Targets ---
-    if data == "t:add":
-        PENDING_INPUT[uid] = {"action": "add_target"}
-        await query.edit_message_text("📤 Target Channel ki post Forward karein (ya Group me `/id` likhkar ID paste karein):")
-        return
-
-    if data.startswith("t:v:"):
-        tid_str = data.split(":", 2)[2]
-        if tid_str in CONFIG["targets"]:
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("t:tog:"):
-        tid_str = data.split(":", 2)[2]
-        if tid_str in CONFIG["targets"]:
-            CONFIG["targets"][tid_str]["enabled"] = not CONFIG["targets"][tid_str].get("enabled", True)
-            await save_config()
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("t:pin:"):
-        tid_str = data.split(":", 2)[2]
-        if tid_str in CONFIG["targets"]:
-            CONFIG["targets"][tid_str]["auto_pin"] = not CONFIG["targets"][tid_str].get("auto_pin", False)
-            await save_config()
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("t:test:"):
-        tid_str = data.split(":", 2)[2]
-        t = CONFIG["targets"].get(tid_str)
-        if t:
-            try:
-                m = await context.bot.send_message(chat_id=t["id"], text="✅ Test Post (Checking Delete Perm)!")
-                await asyncio.sleep(1.2)
-                ok, reason = await safe_delete_message(context.bot, t["id"], m.message_id)
-                await query.answer(f"✅ Send OK! Delete Perm: {'✅ OK' if ok else '❌ ' + reason}", show_alert=True)
-            except Exception as e:
-                await query.answer(f"❌ Failed: {e}", show_alert=True)
-        return
-
-    if data.startswith("t:del:"):
-        tid_str = data.split(":", 2)[2]
-        CONFIG["targets"].pop(tid_str, None)
-        await save_config()
-        text, mk = build_targets_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("t:q:"):
-        tid_str = data.split(":", 2)[2]
-        text, mk = build_quality_menu(tid_str)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("tq:"):
-        _, tid_str, q = data.split(":", 2)
-        t = CONFIG["targets"].get(tid_str)
-        if not t:
             return
-        quals = t.get("qualities", ["all"])
-        if q == "all":
-            quals = ["all"]
-        else:
-            if "all" in quals:
-                quals.remove("all")
-            if q in quals:
-                quals.remove(q)
-            else:
-                quals.append(q)
-            if not quals:
-                quals = ["all"]
-        t["qualities"] = quals
-        await save_config()
-        text, mk = build_quality_menu(tid_str)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
 
-    if data.startswith("tqc:"):
-        _, tid_str, cq_prefix = data.split(":", 2)
-        t = CONFIG["targets"].get(tid_str)
-        if t:
-            t["qualities"] = [x for x in t.get("qualities", []) if not x.startswith(cq_prefix)] or ["all"]
+        if data == "bak:dl":
+            raw = json.dumps(CONFIG, indent=2, ensure_ascii=False).encode("utf-8")
+            bio = BytesIO(raw)
+            bio.name = "bot_backup.json"
+            await context.bot.send_document(chat_id=uid, document=bio, caption="💾 Backup JSON (Restore: reply with /restore)")
+            await ans("💾 Backup sent to your DM!")
+            return
+
+        if data == "m:adm":
+            if uid != OWNER_ID:
+                await ans("Sirf Owner admins manage kar sakta hai!", alert=True)
+                return
+            adms = "\n".join(f"• <code>{a}</code>" for a in CONFIG.get("admins", [])) or "None"
+            await safe_edit(
+                query,
+                f"👥 <b>BOT ADMINS</b>\n\nOwner: <code>{OWNER_ID}</code>\nExtra Admins:\n{adms}",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ Add Admin", callback_data="adm:add"), InlineKeyboardButton("➖ Remove Admin", callback_data="adm:rem")],
+                    [InlineKeyboardButton("◀️ Back", callback_data="m:glob")],
+                ]),
+            )
+            return
+
+        if data in ("adm:add", "adm:rem"):
+            PENDING_INPUT[uid] = {"action": data}
+            await safe_edit(query, "👤 User ID bhejein:", cancel_kb("m:adm"))
+            return
+
+        # --- Delete Actions ---
+        if data == "del:login":
+            if uid != OWNER_ID:
+                await ans("Sirf Owner login kar sakta hai!", alert=True)
+                return
+            await start_inbot_login(uid, lambda txt, **kw: safe_edit(query, txt, kw.get("reply_markup")))
+            return
+
+        if data == "del:notify":
+            CONFIG["settings"]["sync_notify"] = not CONFIG["settings"].get("sync_notify", True)
+            await save_config()
+            await ans("🔔 Delete Alerts ON" if CONFIG["settings"]["sync_notify"] else "🔕 Delete Alerts OFF")
+            text, mk = build_delete_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "del:recent":
+            text, mk = build_recent_posts_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "del:bulk":
+            PENDING_INPUT[uid] = {"action": "bulk_del_start"}
+            await safe_edit(
+                query,
+                "💥 <b>BULK DELETE (Step 1/2)</b>\nDB Channel ki <b>Start Post</b> ka link bhejein ya Forward karein:",
+                cancel_kb("m:delmenu"),
+            )
+            return
+
+        if data.startswith("del:ask:"):
+            db_key = data.split(":", 2)[2]
+            entry = POST_MAP.get(db_key)
+            if not entry:
+                await safe_edit(query, "❌ Record nahi mila.", cancel_kb("m:delmenu"))
+                return
+            text, mk = build_delete_confirm_card(db_key, entry)
+            await safe_edit(query, text, mk)
+            return
+
+        if data.startswith("del:t:") or data.startswith("del:all:"):
+            parts = data.split(":", 2)
+            include_db = (parts[1] == "all")
+            db_key = parts[2]
+            await ans("⏳ Deleting...")
+            await safe_edit(query, "⏳ Sabhi channels/groups se delete ho raha hai...")
+            ok, fail, total = await delete_by_db_key(context.bot, db_key, include_db=include_db)
+            await safe_edit(
+                query,
+                f"✅ <b>Deleted {ok}/{total}!</b> (Failed/Old: {fail})",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Panel", callback_data="m:main")]]),
+            )
+            return
+
+        if data.startswith("del:alb:"):
+            db_key = data.split(":", 2)[2]
+            entry = POST_MAP.get(db_key)
+            alb_id = entry.get("album_id", "") if entry else ""
+            alb_keys = list(ALBUM_MAP.get(alb_id, [db_key]))
+            await ans("⏳ Deleting album...")
+            await safe_edit(query, f"⏳ Album ({len(alb_keys)} items) delete ho raha hai...")
+            ok_tot, att_tot = 0, 0
+            for ak in alb_keys:
+                o, _, t = await delete_by_db_key(context.bot, ak, include_db=True)
+                ok_tot += o
+                att_tot += t
+            await safe_edit(
+                query,
+                f"✅ <b>Album Deleted ({ok_tot}/{att_tot})!</b>",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Panel", callback_data="m:main")]]),
+            )
+            return
+
+        if data.startswith("bdel:"):
+            _, mode, db_id_s, s_id_s, e_id_s = data.split(":")
+            await ans("⏳ Bulk delete started...")
+            await safe_edit(query, "⏳ Bulk delete shuru...")
+            asyncio.create_task(run_bulk_delete_job(context.bot, uid, query.message.message_id, int(db_id_s), int(s_id_s), int(e_id_s), mode == "all"))
+            return
+
+        # --- Auto-Discovered ---
+        if data.startswith("disc:"):
+            parts = data.split(":")
+            if parts[1] == "ign":
+                await safe_edit(query, "✖️ Ignored.")
+                return
+            cid_str = parts[2]
+            cid = int(cid_str)
+            title = DISCOVERED_CHATS.get(cid_str, cid_str)
+            if parts[1] == "db":
+                CONFIG["db_channels"][cid_str] = {"id": cid, "title": title, "enabled": True}
+                await save_config()
+                await ans("✅ Added as DB Channel!")
+                await safe_edit(query, f"✅ <b>{html.escape(title)}</b> DB Channel add ho gaya!", InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Panel", callback_data="m:main")]]))
+            elif parts[1] == "t":
+                CONFIG["targets"][cid_str] = make_target_dict(cid, title)
+                await save_config()
+                await ans("✅ Added as Target!")
+                text, mk = build_target_detail_menu(cid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        # --- DB Channels ---
+        if data == "db:add":
+            PENDING_INPUT[uid] = {"action": "add_db"}
+            await safe_edit(query, "📥 Apne DB Channel ki koi 1 post yahan <b>Forward</b> karein (ya ID bhejein):", cancel_kb("m:dbs"))
+            return
+
+        if data.startswith("db:v:"):
+            cid_str = data.split(":", 2)[2]
+            db = CONFIG["db_channels"].get(cid_str)
+            if db:
+                await safe_edit(
+                    query,
+                    f"📥 <b>{html.escape(db['title'])}</b>\nID: <code>{db['id']}</code>\nStatus: <b>{'🟢 Active' if db.get('enabled', True) else '🔴 Muted'}</b>",
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🔴 Mute" if db.get("enabled", True) else "🟢 Unmute", callback_data=f"db:tog:{cid_str}"),
+                         InlineKeyboardButton("🗑️ Remove", callback_data=f"db:del:{cid_str}")],
+                        [InlineKeyboardButton("◀️ Back", callback_data="m:dbs")],
+                    ]),
+                )
+            return
+
+        if data.startswith("db:tog:"):
+            cid_str = data.split(":", 2)[2]
+            if cid_str in CONFIG["db_channels"]:
+                CONFIG["db_channels"][cid_str]["enabled"] = not CONFIG["db_channels"][cid_str].get("enabled", True)
+                await save_config()
+            text, mk = build_dbs_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        if data.startswith("db:del:"):
+            cid_str = data.split(":", 2)[2]
+            CONFIG["db_channels"].pop(cid_str, None)
+            await save_config()
+            await ans("🗑️ DB Channel removed!")
+            text, mk = build_dbs_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        # --- Targets ---
+        if data == "t:add":
+            PENDING_INPUT[uid] = {"action": "add_target"}
+            await safe_edit(
+                query,
+                "📤 <b>Add Target Channel / Group</b>\n\n"
+                "• Channel ki koi 1 post yahan <b>Forward</b> karein.\n"
+                "• Group ke liye group me <code>/id</code> likhkar ID copy karein aur yahan paste karein.",
+                cancel_kb("m:tgts"),
+            )
+            return
+
+        if data.startswith("t:v:"):
+            tid_str = data.split(":", 2)[2]
+            if tid_str in CONFIG["targets"]:
+                text, mk = build_target_detail_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        if data.startswith("t:adv:"):
+            tid_str = data.split(":", 2)[2]
+            if tid_str in CONFIG["targets"]:
+                text, mk = build_target_adv_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        if data.startswith("t:tog:"):
+            tid_str = data.split(":", 2)[2]
+            if tid_str in CONFIG["targets"]:
+                CONFIG["targets"][tid_str]["enabled"] = not CONFIG["targets"][tid_str].get("enabled", True)
+                await save_config()
+                await ans("🟢 Target Active" if CONFIG["targets"][tid_str]["enabled"] else "🔴 Target Muted")
+                text, mk = build_target_detail_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        if data.startswith("t:pin:"):
+            tid_str = data.split(":", 2)[2]
+            if tid_str in CONFIG["targets"]:
+                CONFIG["targets"][tid_str]["auto_pin"] = not CONFIG["targets"][tid_str].get("auto_pin", False)
+                await save_config()
+                await ans("📌 Auto-Pin ON" if CONFIG["targets"][tid_str]["auto_pin"] else "📌 Auto-Pin OFF")
+                text, mk = build_target_adv_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        if data.startswith("t:test:"):
+            tid_str = data.split(":", 2)[2]
+            t = CONFIG["targets"].get(tid_str)
+            if t:
+                try:
+                    m = await context.bot.send_message(chat_id=t["id"], text="✅ Test Post (Checking Post & Delete Permission)...")
+                    await asyncio.sleep(1.0)
+                    ok, reason = await safe_delete_message(context.bot, t["id"], m.message_id)
+                    await ans(f"✅ Post Sent OK!\n🗑️ Delete Perm: {'✅ OK' if ok else '❌ ' + reason}", alert=True)
+                except Exception as e:
+                    await ans(f"❌ Failed: {e}", alert=True)
+            return
+
+        if data.startswith("t:prev:"):
+            tid_str = data.split(":", 2)[2]
+            t = CONFIG["targets"].get(tid_str)
+            if not t:
+                return
+            sample_meta = {
+                "media_type": "video",
+                "filename": "Sample_Movie_2026_720p_Hindi.mkv",
+                "size_str": "850.5 MB",
+                "quality": "720P",
+                "raw_text": "Sample Movie 2026 720p Hindi\nOriginal caption from @OldChannel https://t.me/oldlink",
+            }
+            global_same = CONFIG["settings"].get("same_to_same", True)
+            mode = t.get("caption_mode", "same")
+            if global_same or mode == "same":
+                prev_html = html.escape(sample_meta["raw_text"])
+            elif mode == "remove":
+                prev_html = "<i>(No Caption — Sirf video/file jayegi)</i>"
+            else:
+                prev_html = build_formatted_html(sample_meta, t, CONFIG["settings"])
+
+            btn_t = t.get("button_text", "").strip()
+            btn_u = t.get("button_url", "").strip()
+            kb_rows = []
+            if btn_t and btn_u:
+                kb_rows.append([InlineKeyboardButton(btn_t, url=btn_u)])
+            kb_rows.append([InlineKeyboardButton("◀️ Back to Target", callback_data=f"t:v:{tid_str}")])
+
+            await safe_edit(
+                query,
+                f"👁️ <b>LIVE POST PREVIEW ({html.escape(t['title'])})</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n{prev_html}",
+                InlineKeyboardMarkup(kb_rows),
+            )
+            return
+
+        if data.startswith("t:del:"):
+            tid_str = data.split(":", 2)[2]
+            CONFIG["targets"].pop(tid_str, None)
+            await save_config()
+            await ans("🗑️ Target removed!")
+            text, mk = build_targets_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        # --- Quality ---
+        if data.startswith("t:q:"):
+            tid_str = data.split(":", 2)[2]
+            text, mk = build_quality_menu(tid_str)
+            await safe_edit(query, text, mk)
+            return
+
+        if data.startswith("tq:"):
+            _, tid_str, q = data.split(":", 2)
+            t = CONFIG["targets"].get(tid_str)
+            if not t:
+                return
+            quals = t.get("qualities", ["all"])
+            if q == "all":
+                quals = ["all"]
+            else:
+                if "all" in quals:
+                    quals.remove("all")
+                if q in quals:
+                    quals.remove(q)
+                else:
+                    quals.append(q)
+                if not quals:
+                    quals = ["all"]
+            t["qualities"] = quals
             await save_config()
             text, mk = build_quality_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("tqadd:"):
-        tid_str = data.split(":", 1)[1]
-        PENDING_INPUT[uid] = {"action": "add_quality_kw", "target_id": tid_str}
-        await query.edit_message_text("🎞️ Custom keyword bhejein (jaise `Hindi`):")
-        return
-
-    if data.startswith("t:m:"):
-        tid_str = data.split(":", 2)[2]
-        text, mk = build_media_menu(tid_str)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("tm:"):
-        _, tid_str, m = data.split(":", 2)
-        t = CONFIG["targets"].get(tid_str)
-        if not t:
+            await safe_edit(query, text, mk)
             return
-        mtypes = t.get("media_types", ["all"])
-        if m == "all":
-            mtypes = ["all"]
-        else:
-            if "all" in mtypes:
-                mtypes.remove("all")
-            if m in mtypes:
-                mtypes.remove(m)
-            else:
-                mtypes.append(m)
-            if not mtypes:
+
+        if data.startswith("tqc:"):
+            _, tid_str, cq_prefix = data.split(":", 2)
+            t = CONFIG["targets"].get(tid_str)
+            if t:
+                t["qualities"] = [x for x in t.get("qualities", []) if not x.startswith(cq_prefix)] or ["all"]
+                await save_config()
+                text, mk = build_quality_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        if data.startswith("tqadd:"):
+            tid_str = data.split(":", 1)[1]
+            PENDING_INPUT[uid] = {"action": "add_quality_kw", "target_id": tid_str}
+            await safe_edit(query, "🎞️ Custom keyword bhejein (jaise <code>Hindi</code> ya <code>Dual Audio</code>):", cancel_kb(f"t:q:{tid_str}"))
+            return
+
+        # --- Media Types ---
+        if data.startswith("t:m:"):
+            tid_str = data.split(":", 2)[2]
+            text, mk = build_media_menu(tid_str)
+            await safe_edit(query, text, mk)
+            return
+
+        if data.startswith("tm:"):
+            _, tid_str, m = data.split(":", 2)
+            t = CONFIG["targets"].get(tid_str)
+            if not t:
+                return
+            mtypes = t.get("media_types", ["all"])
+            if m == "all":
                 mtypes = ["all"]
-        t["media_types"] = mtypes
-        await save_config()
-        text, mk = build_media_menu(tid_str)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("t:c:"):
-        tid_str = data.split(":", 2)[2]
-        text, mk = build_caption_menu(tid_str)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("tc:set:"):
-        _, _, tid_str, new_mode = data.split(":", 3)
-        t = CONFIG["targets"].get(tid_str)
-        if t:
-            t["caption_mode"] = new_mode
-            if new_mode != "same":
-                CONFIG["settings"]["same_to_same"] = False
+            else:
+                if "all" in mtypes:
+                    mtypes.remove("all")
+                if m in mtypes:
+                    mtypes.remove(m)
+                else:
+                    mtypes.append(m)
+                if not mtypes:
+                    mtypes = ["all"]
+            t["media_types"] = mtypes
             await save_config()
+            text, mk = build_media_menu(tid_str)
+            await safe_edit(query, text, mk)
+            return
+
+        # --- Caption & Button ---
+        if data.startswith("t:c:"):
+            tid_str = data.split(":", 2)[2]
             text, mk = build_caption_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("tc:"):
-        _, sub, tid_str = data.split(":", 2)
-        t = CONFIG["targets"].get(tid_str)
-        if not t:
+            await safe_edit(query, text, mk)
             return
-        if sub == "lnk":
-            t["strip_links"] = not t.get("strip_links", False)
-            await save_config()
-            text, mk = build_caption_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        elif sub == "clr":
-            t["header"], t["footer"] = "", ""
-            await save_config()
-            text, mk = build_caption_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        elif sub in ("hdr", "ftr"):
-            PENDING_INPUT[uid] = {"action": f"set_{sub}", "target_id": tid_str}
-            await query.edit_message_text(f"✏️ {'Header' if sub == 'hdr' else 'Footer'} text bhejein:")
-        return
 
-    if data.startswith("t:r:"):
-        tid_str = data.split(":", 2)[2]
-        t = CONFIG["targets"].get(tid_str)
-        if not t:
+        if data.startswith("tc:set:"):
+            _, _, tid_str, new_mode = data.split(":", 3)
+            t = CONFIG["targets"].get(tid_str)
+            if t:
+                t["caption_mode"] = new_mode
+                if new_mode != "same":
+                    CONFIG["settings"]["same_to_same"] = False
+                    await ans(f"✏️ Caption set to {new_mode.upper()} (Global Original turned OFF)")
+                else:
+                    await ans("🔒 Target set to Original Caption!")
+                await save_config()
+                text, mk = build_caption_menu(tid_str)
+                await safe_edit(query, text, mk)
             return
-        reps = t.get("replacements", {})
-        rep_txt = "\n".join(f"• <code>{html.escape(k)}</code> ➔ <code>{html.escape(v)}</code>" for k, v in reps.items()) or "None"
-        await query.edit_message_text(
-            f"🔁 <b>FIND & REPLACE:</b>\n\n{rep_txt}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ Add Rule", callback_data=f"tr:add:{tid_str}"), InlineKeyboardButton("🧹 Clear", callback_data=f"tr:clr:{tid_str}")],
-                [InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")],
-            ]),
-        )
-        return
 
-    if data.startswith("tr:"):
-        _, sub, tid_str = data.split(":", 2)
-        if sub == "add":
-            PENDING_INPUT[uid] = {"action": "add_rep", "target_id": tid_str}
-            await query.edit_message_text("🔁 Format: `old | new`", parse_mode=ParseMode.MARKDOWN)
-        elif sub == "clr" and tid_str in CONFIG["targets"]:
-            CONFIG["targets"][tid_str]["replacements"] = {}
-            await save_config()
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("t:k:"):
-        tid_str = data.split(":", 2)[2]
-        t = CONFIG["targets"].get(tid_str)
-        if not t:
+        if data.startswith("tc:"):
+            _, sub, tid_str = data.split(":", 2)
+            t = CONFIG["targets"].get(tid_str)
+            if not t:
+                return
+            if sub == "lnk":
+                t["strip_links"] = not t.get("strip_links", False)
+                await save_config()
+                text, mk = build_caption_menu(tid_str)
+                await safe_edit(query, text, mk)
+            elif sub == "clr":
+                t["header"], t["footer"] = "", ""
+                await save_config()
+                await ans("🧹 Header & Footer cleared!")
+                text, mk = build_caption_menu(tid_str)
+                await safe_edit(query, text, mk)
+            elif sub in ("hdr", "ftr"):
+                PENDING_INPUT[uid] = {"action": f"set_{sub}", "target_id": tid_str}
+                await safe_edit(
+                    query,
+                    f"✏️ Apna {'Header' if sub == 'hdr' else 'Footer'} text bhejein:\n\n"
+                    f"<i>Smart Tags: <code>{{filename}}</code>, <code>{{size}}</code>, <code>{{quality}}</code></i>",
+                    cancel_kb(f"t:c:{tid_str}"),
+                )
             return
-        bl = ", ".join(t.get("blacklist", [])) or "None"
-        wl = ", ".join(t.get("whitelist", [])) or "None"
-        await query.edit_message_text(
-            f"🚫 <b>BLACKLIST:</b> <code>{html.escape(bl)}</code>\n✅ <b>WHITELIST:</b> <code>{html.escape(wl)}</code>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ Add BL", callback_data=f"tk:bl:{tid_str}"), InlineKeyboardButton("➕ Add WL", callback_data=f"tk:wl:{tid_str}")],
-                [InlineKeyboardButton("🧹 Clear BL", callback_data=f"tk:cbl:{tid_str}"), InlineKeyboardButton("🧹 Clear WL", callback_data=f"tk:cwl:{tid_str}")],
-                [InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")],
-            ]),
-        )
-        return
 
-    if data.startswith("tk:"):
-        _, sub, tid_str = data.split(":", 2)
-        t = CONFIG["targets"].get(tid_str)
-        if not t:
-            return
-        if sub in ("bl", "wl"):
-            PENDING_INPUT[uid] = {"action": f"add_{sub}", "target_id": tid_str}
-            await query.edit_message_text("Comma lagakar words bhejein (jaise `promo, sample`):")
-        elif sub == "cbl":
-            t["blacklist"] = []
-            await save_config()
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        elif sub == "cwl":
-            t["whitelist"] = []
-            await save_config()
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("t:b:"):
-        tid_str = data.split(":", 2)[2]
-        t = CONFIG["targets"].get(tid_str)
-        if not t:
-            return
-        cur = f"{t['button_text']} -> {t['button_url']}" if t.get("button_text") else "None"
-        await query.edit_message_text(
-            f"🔘 <b>URL BUTTON:</b> <code>{html.escape(cur)}</code>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ Set Button", callback_data=f"tb:set:{tid_str}"), InlineKeyboardButton("🗑️ Remove", callback_data=f"tb:del:{tid_str}")],
-                [InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")],
-            ]),
-        )
-        return
-
-    if data.startswith("tb:"):
-        _, sub, tid_str = data.split(":", 2)
-        if sub == "set":
-            PENDING_INPUT[uid] = {"action": "set_btn", "target_id": tid_str}
-            await query.edit_message_text("🔘 Format: `Join Channel | https://t.me/link`", parse_mode=ParseMode.MARKDOWN)
-        elif sub == "del" and tid_str in CONFIG["targets"]:
-            CONFIG["targets"][tid_str]["button_text"] = ""
-            CONFIG["targets"][tid_str]["button_url"] = ""
-            await save_config()
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("t:ad:"):
-        tid_str = data.split(":", 2)[2]
-        t = CONFIG["targets"].get(tid_str)
-        if t:
-            await query.edit_message_text(
-                f"⏳ <b>AUTO-DELETE TIMER:</b> <code>{t.get('auto_delete_min', 0)} min</code>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("Off", callback_data=f"tad:{tid_str}:0"), InlineKeyboardButton("15m", callback_data=f"tad:{tid_str}:15"),
-                     InlineKeyboardButton("1h", callback_data=f"tad:{tid_str}:60"), InlineKeyboardButton("24h", callback_data=f"tad:{tid_str}:1440")],
-                    [InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")],
+        # --- Find & Replace ---
+        if data.startswith("t:r:"):
+            tid_str = data.split(":", 2)[2]
+            t = CONFIG["targets"].get(tid_str)
+            if not t:
+                return
+            reps = t.get("replacements", {})
+            rep_txt = "\n".join(f"• <code>{html.escape(k)}</code> ➔ <code>{html.escape(v)}</code>" for k, v in reps.items()) or "None"
+            await safe_edit(
+                query,
+                f"🔁 <b>FIND & REPLACE: {html.escape(t['title'])}</b>\n\n{rep_txt}",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ Add Rule", callback_data=f"tr:add:{tid_str}"), InlineKeyboardButton("🧹 Clear", callback_data=f"tr:clr:{tid_str}")],
+                    [InlineKeyboardButton("◀️ Back", callback_data=f"t:adv:{tid_str}")],
                 ]),
             )
-        return
-
-    if data.startswith("tad:"):
-        _, tid_str, mins_str = data.split(":", 2)
-        if tid_str in CONFIG["targets"]:
-            CONFIG["targets"][tid_str]["auto_delete_min"] = int(mins_str)
-            await save_config()
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "g:mode":
-        CONFIG["settings"]["copy_mode"] = not CONFIG["settings"].get("copy_mode", True)
-        await save_config()
-        text, mk = build_global_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "g:dup":
-        CONFIG["settings"]["duplicate_filter"] = not CONFIG["settings"].get("duplicate_filter", False)
-        await save_config()
-        text, mk = build_global_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "g:log":
-        PENDING_INPUT[uid] = {"action": "set_log"}
-        await query.edit_message_text("📢 Log Channel ki post Forward karein ya ID bhejein (0 to off):")
-        return
-
-    if data == "g:ftr":
-        PENDING_INPUT[uid] = {"action": "set_global_ftr"}
-        await query.edit_message_text("⬇️ Global Footer text bhejein:")
-        return
-
-    if data == "g:bl":
-        PENDING_INPUT[uid] = {"action": "add_global_bl"}
-        await query.edit_message_text("🚫 Comma lagakar Global Blacklist words bhejein:")
-        return
-
-    if data == "g:cbl":
-        CONFIG["settings"]["global_blacklist"] = []
-        await save_config()
-        text, mk = build_global_menu()
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data == "m:bat":
-        if uid in BATCH_TASKS:
-            await query.answer("Batch pehle se chal raha hai!", show_alert=True)
             return
-        await query.edit_message_text(
-            "⚡ <b>BATCH OLD POSTS</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⚡ Direct Fast", callback_data="bat:go:fast"), InlineKeyboardButton("🧠 Smart Filtered", callback_data="bat:go:smart")],
-                [InlineKeyboardButton("🔙 Back", callback_data="m:main")],
-            ]),
-        )
-        return
 
-    if data.startswith("bat:go:"):
-        mode = data.split(":")[2]
-        PENDING_INPUT[uid] = {"action": "batch_start", "smart": (mode == "smart")}
-        await query.edit_message_text("⚡ <b>Step 1/2:</b> DB Channel ki <b>Start Post</b> link bhejein ya Forward karein:", parse_mode=ParseMode.HTML)
-        return
+        if data.startswith("tr:"):
+            _, sub, tid_str = data.split(":", 2)
+            if sub == "add":
+                PENDING_INPUT[uid] = {"action": "add_rep", "target_id": tid_str}
+                await safe_edit(query, "🔁 Format me bhejein: <code>old_word | new_word</code>\nExample: <code>@OldDB | @MyChannel</code>", cancel_kb(f"t:r:{tid_str}"))
+            elif sub == "clr" and tid_str in CONFIG["targets"]:
+                CONFIG["targets"][tid_str]["replacements"] = {}
+                await save_config()
+                await ans("🧹 Replace rules cleared!")
+                text, mk = build_target_adv_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
 
-    if data.startswith("bat:stop:"):
-        target_uid = int(data.split(":")[2])
-        if target_uid in BATCH_TASKS:
-            BATCH_TASKS[target_uid]["cancel"] = True
-        return
+        # --- Blacklist / Whitelist ---
+        if data.startswith("t:k:"):
+            tid_str = data.split(":", 2)[2]
+            t = CONFIG["targets"].get(tid_str)
+            if not t:
+                return
+            bl = ", ".join(t.get("blacklist", [])) or "None"
+            wl = ", ".join(t.get("whitelist", [])) or "None"
+            await safe_edit(
+                query,
+                f"🚫 <b>BLACKLIST (Skip if found):</b>\n<code>{html.escape(bl)}</code>\n\n"
+                f"✅ <b>WHITELIST (Only if found):</b>\n<code>{html.escape(wl)}</code>",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ Add BL", callback_data=f"tk:bl:{tid_str}"), InlineKeyboardButton("➕ Add WL", callback_data=f"tk:wl:{tid_str}")],
+                    [InlineKeyboardButton("🧹 Clear BL", callback_data=f"tk:cbl:{tid_str}"), InlineKeyboardButton("🧹 Clear WL", callback_data=f"tk:cwl:{tid_str}")],
+                    [InlineKeyboardButton("◀️ Back", callback_data=f"t:adv:{tid_str}")],
+                ]),
+            )
+            return
+
+        if data.startswith("tk:"):
+            _, sub, tid_str = data.split(":", 2)
+            t = CONFIG["targets"].get(tid_str)
+            if not t:
+                return
+            if sub in ("bl", "wl"):
+                PENDING_INPUT[uid] = {"action": f"add_{sub}", "target_id": tid_str}
+                await safe_edit(query, "Comma lagakar words bhejein (jaise <code>promo, sample, trailer</code>):", cancel_kb(f"t:k:{tid_str}"))
+            elif sub == "cbl":
+                t["blacklist"] = []
+                await save_config()
+                await ans("🧹 Blacklist cleared!")
+                text, mk = build_target_adv_menu(tid_str)
+                await safe_edit(query, text, mk)
+            elif sub == "cwl":
+                t["whitelist"] = []
+                await save_config()
+                await ans("🧹 Whitelist cleared!")
+                text, mk = build_target_adv_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        # --- URL Button ---
+        if data.startswith("tb:"):
+            _, sub, tid_str = data.split(":", 2)
+            if sub == "set":
+                PENDING_INPUT[uid] = {"action": "set_btn", "target_id": tid_str}
+                await safe_edit(query, "🔘 Format me bhejein: <code>Join Channel | https://t.me/yourlink</code>", cancel_kb(f"t:c:{tid_str}"))
+            elif sub == "del" and tid_str in CONFIG["targets"]:
+                CONFIG["targets"][tid_str]["button_text"] = ""
+                CONFIG["targets"][tid_str]["button_url"] = ""
+                await save_config()
+                await ans("🗑️ URL Button removed!")
+                text, mk = build_caption_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        # --- Size Filter ---
+        if data.startswith("t:sz:"):
+            tid_str = data.split(":", 2)[2]
+            t = CONFIG["targets"].get(tid_str)
+            if t:
+                cur = t.get("min_size_mb", 0)
+                await safe_edit(
+                    query,
+                    f"📦 <b>MIN FILE SIZE FILTER: {html.escape(t['title'])}</b>\nCurrent: <b>{f'Skip < {cur} MB' if cur > 0 else 'Off (All Sizes)'}</b>",
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton("Off", callback_data=f"tsz:{tid_str}:0"), InlineKeyboardButton("> 5 MB", callback_data=f"tsz:{tid_str}:5"),
+                         InlineKeyboardButton("> 20 MB", callback_data=f"tsz:{tid_str}:20"), InlineKeyboardButton("> 50 MB", callback_data=f"tsz:{tid_str}:50")],
+                        [InlineKeyboardButton("> 100 MB", callback_data=f"tsz:{tid_str}:100"), InlineKeyboardButton("> 300 MB", callback_data=f"tsz:{tid_str}:300")],
+                        [InlineKeyboardButton("◀️ Back", callback_data=f"t:adv:{tid_str}")],
+                    ]),
+                )
+            return
+
+        if data.startswith("tsz:"):
+            _, tid_str, mb_s = data.split(":", 2)
+            if tid_str in CONFIG["targets"]:
+                CONFIG["targets"][tid_str]["min_size_mb"] = int(mb_s)
+                await save_config()
+                await ans(f"📦 Size Filter: > {mb_s} MB" if int(mb_s) > 0 else "📦 Size Filter OFF")
+                text, mk = build_target_adv_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        # --- Speed / Delay ---
+        if data.startswith("t:sp:"):
+            tid_str = data.split(":", 2)[2]
+            t = CONFIG["targets"].get(tid_str)
+            if t:
+                cur = t.get("delay_sec", 0)
+                await safe_edit(
+                    query,
+                    f"⏱️ <b>FORWARD SPEED / DELAY: {html.escape(t['title'])}</b>\nCurrent: <b>{f'{cur}s gap' if cur > 0 else '⚡ Instant (0s)'}</b>",
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton("⚡ Instant", callback_data=f"tsp:{tid_str}:0"), InlineKeyboardButton("2s", callback_data=f"tsp:{tid_str}:2"),
+                         InlineKeyboardButton("5s", callback_data=f"tsp:{tid_str}:5"), InlineKeyboardButton("10s", callback_data=f"tsp:{tid_str}:10")],
+                        [InlineKeyboardButton("◀️ Back", callback_data=f"t:adv:{tid_str}")],
+                    ]),
+                )
+            return
+
+        if data.startswith("tsp:"):
+            _, tid_str, sec_s = data.split(":", 2)
+            if tid_str in CONFIG["targets"]:
+                CONFIG["targets"][tid_str]["delay_sec"] = int(sec_s)
+                await save_config()
+                await ans(f"⏱️ Speed set: {sec_s}s gap" if int(sec_s) > 0 else "⚡ Speed set: Instant!")
+                text, mk = build_target_adv_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        # --- Self-Destruct Timer ---
+        if data.startswith("t:ad:"):
+            tid_str = data.split(":", 2)[2]
+            t = CONFIG["targets"].get(tid_str)
+            if t:
+                await safe_edit(
+                    query,
+                    f"⏳ <b>SELF-DESTRUCT TIMER (Per Target):</b> <code>{t.get('auto_delete_min', 0)} min</code>\n<i>(Is channel me post aane ke kitni der baad khud delete ho)</i>",
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton("Off", callback_data=f"tad:{tid_str}:0"), InlineKeyboardButton("15m", callback_data=f"tad:{tid_str}:15"),
+                         InlineKeyboardButton("1h", callback_data=f"tad:{tid_str}:60"), InlineKeyboardButton("24h", callback_data=f"tad:{tid_str}:1440")],
+                        [InlineKeyboardButton("◀️ Back", callback_data=f"t:adv:{tid_str}")],
+                    ]),
+                )
+            return
+
+        if data.startswith("tad:"):
+            _, tid_str, mins_str = data.split(":", 2)
+            if tid_str in CONFIG["targets"]:
+                CONFIG["targets"][tid_str]["auto_delete_min"] = int(mins_str)
+                await save_config()
+                await ans(f"⏳ Timer set: {mins_str}m" if int(mins_str) > 0 else "⏳ Timer OFF")
+                text, mk = build_target_adv_menu(tid_str)
+                await safe_edit(query, text, mk)
+            return
+
+        # --- Source DB Routing ---
+        if data.startswith("t:db:"):
+            tid_str = data.split(":", 2)[2]
+            t = CONFIG["targets"].get(tid_str)
+            if not t:
+                return
+            src_dbs = t.get("source_dbs", [])
+            kb = [[InlineKeyboardButton(f"{'✅' if not src_dbs else '⬜'} ALL DB Channels", callback_data=f"tdb:{tid_str}:all")]]
+            for db_s, db_info in CONFIG.get("db_channels", {}).items():
+                mark = "✅" if int(db_s) in src_dbs else "⬜"
+                kb.append([InlineKeyboardButton(f"{mark} {db_info['title'][:25]}", callback_data=f"tdb:{tid_str}:{db_s}")])
+            kb.append([InlineKeyboardButton("◀️ Back", callback_data=f"t:adv:{tid_str}")])
+            await safe_edit(query, f"📥 <b>SOURCE DB ROUTING: {html.escape(t['title'])}</b>\nKis DB channel se posts is target me aayein:", InlineKeyboardMarkup(kb))
+            return
+
+        if data.startswith("tdb:"):
+            _, tid_str, db_arg = data.split(":", 2)
+            t = CONFIG["targets"].get(tid_str)
+            if not t:
+                return
+            if db_arg == "all":
+                t["source_dbs"] = []
+            else:
+                db_id = int(db_arg)
+                lst = t.get("source_dbs", [])
+                if db_id in lst:
+                    lst.remove(db_id)
+                else:
+                    lst.append(db_id)
+                t["source_dbs"] = lst
+            await save_config()
+            src_dbs = t.get("source_dbs", [])
+            kb = [[InlineKeyboardButton(f"{'✅' if not src_dbs else '⬜'} ALL DB Channels", callback_data=f"tdb:{tid_str}:all")]]
+            for db_s, db_info in CONFIG.get("db_channels", {}).items():
+                mark = "✅" if int(db_s) in src_dbs else "⬜"
+                kb.append([InlineKeyboardButton(f"{mark} {db_info['title'][:25]}", callback_data=f"tdb:{tid_str}:{db_s}")])
+            kb.append([InlineKeyboardButton("◀️ Back", callback_data=f"t:adv:{tid_str}")])
+            await safe_edit(query, f"📥 <b>SOURCE DB ROUTING: {html.escape(t['title'])}</b>\nKis DB channel se posts is target me aayein:", InlineKeyboardMarkup(kb))
+            return
+
+        # --- Copy Settings ---
+        if data.startswith("t:cp:"):
+            tid_str = data.split(":", 2)[2]
+            t = CONFIG["targets"].get(tid_str)
+            if not t:
+                return
+            others = [(oid, oinfo) for oid, oinfo in CONFIG["targets"].items() if oid != tid_str]
+            if not others:
+                await ans("Copy karne ke liye koi dusra Target nahi hai!", alert=True)
+                return
+            kb = [[InlineKeyboardButton(f"📋 Copy from: {oi['title'][:24]}", callback_data=f"tcp:{oid}:{tid_str}")] for oid, oi in others]
+            kb.append([InlineKeyboardButton("◀️ Back", callback_data=f"t:adv:{tid_str}")])
+            await safe_edit(query, f"📋 <b>COPY SETTINGS INTO {html.escape(t['title'])}</b>\nKis channel ki settings copy karni hain?", InlineKeyboardMarkup(kb))
+            return
+
+        if data.startswith("tcp:"):
+            _, from_id, to_id = data.split(":", 2)
+            src = CONFIG["targets"].get(from_id)
+            dst = CONFIG["targets"].get(to_id)
+            if src and dst:
+                for k in (
+                    "qualities", "media_types", "source_dbs", "min_size_mb", "delay_sec",
+                    "blacklist", "whitelist", "caption_mode", "header", "footer",
+                    "replacements", "strip_links", "button_text", "button_url",
+                    "auto_delete_min", "auto_pin"
+                ):
+                    val = src.get(k)
+                    dst[k] = val.copy() if isinstance(val, (list, dict)) else val
+                await save_config()
+                await ans("✅ Saari Settings Copy ho gayin!", alert=True)
+                text, mk = build_target_detail_menu(to_id)
+                await safe_edit(query, text, mk)
+            return
+
+        # --- Global Settings ---
+        if data == "g:mode":
+            CONFIG["settings"]["copy_mode"] = not CONFIG["settings"].get("copy_mode", True)
+            await save_config()
+            await ans("🛡️ Copy Mode (No Tag) ON" if CONFIG["settings"]["copy_mode"] else "↪️ Forward Mode (With Tag) ON")
+            text, mk = build_global_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "g:dup":
+            CONFIG["settings"]["duplicate_filter"] = not CONFIG["settings"].get("duplicate_filter", False)
+            await save_config()
+            await ans("♻️ Duplicate Filter ON" if CONFIG["settings"]["duplicate_filter"] else "♻️ Duplicate Filter OFF")
+            text, mk = build_global_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "g:log":
+            PENDING_INPUT[uid] = {"action": "set_log"}
+            await safe_edit(query, "📢 Log Channel ki koi post Forward karein ya ID bhejein (0 to off):", cancel_kb("m:glob"))
+            return
+
+        if data == "g:ftr":
+            PENDING_INPUT[uid] = {"action": "set_global_ftr"}
+            await safe_edit(query, "⬇️ Global Footer text bhejein (HTML tags & {filename}/{size} supported):", cancel_kb("m:glob"))
+            return
+
+        if data == "g:bl":
+            PENDING_INPUT[uid] = {"action": "add_global_bl"}
+            await safe_edit(query, "🚫 Comma lagakar Global Blacklist words bhejein:", cancel_kb("m:glob"))
+            return
+
+        if data == "g:cbl":
+            CONFIG["settings"]["global_blacklist"] = []
+            await save_config()
+            await ans("🧹 Global Blacklist cleared!")
+            text, mk = build_global_menu()
+            await safe_edit(query, text, mk)
+            return
+
+        # --- Batch ---
+        if data == "m:bat":
+            if uid in BATCH_TASKS:
+                await ans("Batch pehle se chal raha hai!", alert=True)
+                return
+            await safe_edit(
+                query,
+                "⚡ <b>BATCH OLD POSTS</b>\n\n"
+                "• <b>Direct Fast:</b> Bina filter ke sabhi active targets me fast clone.\n"
+                "• <b>Smart Filtered:</b> Quality, Size, Caption & Blacklist ke saath clone.",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("⚡ Direct Fast", callback_data="bat:go:fast"), InlineKeyboardButton("🧠 Smart Filtered", callback_data="bat:go:smart")],
+                    [InlineKeyboardButton("◀️ Back", callback_data="m:main")],
+                ]),
+            )
+            return
+
+        if data.startswith("bat:go:"):
+            mode = data.split(":")[2]
+            PENDING_INPUT[uid] = {"action": "batch_start", "smart": (mode == "smart")}
+            await safe_edit(query, "⚡ <b>Step 1/2:</b> DB Channel ki <b>Start Post</b> link bhejein ya Forward karein:", cancel_kb("m:bat"))
+            return
+
+        if data.startswith("bat:stop:"):
+            target_uid = int(data.split(":")[2])
+            if target_uid in BATCH_TASKS:
+                BATCH_TASKS[target_uid]["cancel"] = True
+                await ans("🛑 Stopping batch...")
+            return
+    finally:
+        await ans()
 
 
 # ================= PRIVATE INPUT HANDLER =================
@@ -1917,35 +2513,36 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
                     text, mk = build_delete_confirm_card(db_key, entry)
                     await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
                 else:
-                    await msg.reply_text("❌ Is post ka record nahi mila.")
+                    await msg.reply_text("❌ Is post ka forward record nahi mila (shayad ye bot se forward nahi hui ya pehle delete ho chuki hai).")
         return
 
     action = state["action"]
 
-    # --- In-Bot Userbot Login Flow ---
+    # --- In-Bot Userbot Login ---
     if action == "login_api_id":
         if not txt.isdigit():
-            await msg.reply_text("❌ API_ID numbers me hota hai! Sahi API_ID bhejein:")
+            await msg.reply_text("❌ API_ID numbers me hota hai! Sahi API_ID bhejein:", reply_markup=cancel_kb("m:delmenu"))
             return
         PENDING_INPUT[uid] = {"action": "login_api_hash", "api_id": int(txt)}
-        await msg.reply_text("🔑 Ab apna <code>API_HASH</code> bhejein:", parse_mode=ParseMode.HTML)
+        await msg.reply_text("🔑 Ab apna <code>API_HASH</code> bhejein:", parse_mode=ParseMode.HTML, reply_markup=cancel_kb("m:delmenu"))
         return
 
     if action == "login_api_hash":
         if len(txt) < 10:
-            await msg.reply_text("❌ Sahi API_HASH bhejein:")
+            await msg.reply_text("❌ Sahi API_HASH bhejein:", reply_markup=cancel_kb("m:delmenu"))
             return
         PENDING_INPUT[uid] = {"action": "login_phone", "api_id": state["api_id"], "api_hash": txt}
         await msg.reply_text(
-            "📱 Ab apna extra Telegram phone number country code ke saath bhejein\n(Example: <code>+919876543210</code>):",
+            "📱 Apna extra Telegram phone number country code ke saath bhejein\n(Example: <code>+919876543210</code>):",
             parse_mode=ParseMode.HTML,
+            reply_markup=cancel_kb("m:delmenu"),
         )
         return
 
     if action == "login_phone":
         phone = txt.replace(" ", "")
         if not phone.startswith("+") or len(phone) < 10:
-            await msg.reply_text("❌ Country code lagakar sahi number bhejein (jaise `+919876543210`):", parse_mode=ParseMode.MARKDOWN)
+            await msg.reply_text("❌ Country code lagakar number bhejein (jaise <code>+919876543210</code>):", parse_mode=ParseMode.HTML, reply_markup=cancel_kb("m:delmenu"))
             return
         aid, ahash = state["api_id"], state["api_hash"]
         client = TelegramClient(StringSession(), aid, ahash)
@@ -1962,66 +2559,57 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
             }
             await msg.reply_text(
                 "📩 <b>OTP Bhej Diya Gaya Hai!</b>\n\n"
-                "⚠️ <b>IMPORTANT RULE:</b> Telegram app me jo 5-digit OTP aaya hai, uske numbers ke beech <b>SPACE</b> daal kar bhejein!\n"
-                "👉 Example: <code>1 2 3 4 5</code>\n\n"
-                "<i>(Agar bina space ke seedha code bhejoge to Telegram security ke karan code expire ho jata hai!)</i>",
+                "⚠️ <b>IMPORTANT:</b> OTP ke numbers ke beech <b>SPACE</b> daal kar bhejein!\n"
+                "👉 Example: <code>1 2 3 4 5</code>",
                 parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb("m:delmenu"),
             )
         except FloodWaitError as e:
             await client.disconnect()
             PENDING_INPUT.pop(uid, None)
-            await msg.reply_text(f"⏳ Telegram ne {e.seconds}s ka limit lagaya hai, thodi der baad /login try karein.")
+            await msg.reply_text(f"⏳ Telegram limit: {e.seconds}s baad dobara try karein.")
         except Exception as e:
             await client.disconnect()
             PENDING_INPUT.pop(uid, None)
-            await msg.reply_text(f"❌ OTP send error: {e}\nDobara /login try karein.")
+            await msg.reply_text(f"❌ OTP error: {e}")
         return
 
     if action == "login_otp":
         code = re.sub(r"\D", "", txt)
         if not code:
-            await msg.reply_text("❌ OTP digits space lagakar bhejein (e.g. `1 2 3 4 5`):", parse_mode=ParseMode.MARKDOWN)
+            await msg.reply_text("❌ OTP digits space lagakar bhejein (e.g. <code>1 2 3 4 5</code>):", parse_mode=ParseMode.HTML, reply_markup=cancel_kb("m:delmenu"))
             return
         client: TelegramClient = state["client"]
         try:
-            await client.sign_in(
-                phone=state["phone"],
-                code=code,
-                phone_code_hash=state["phone_code_hash"],
-            )
+            await client.sign_in(phone=state["phone"], code=code, phone_code_hash=state["phone_code_hash"])
         except SessionPasswordNeededError:
             state["action"] = "login_2fa"
-            await msg.reply_text("🔐 Is account par Two-Step Verification laga hai. Apna Password bhejein:")
+            await msg.reply_text("🔐 Two-Step Verification Password bhejein:", reply_markup=cancel_kb("m:delmenu"))
             return
         except PhoneCodeInvalidError:
-            await msg.reply_text("❌ Galat OTP! Sahi code space lagakar dobara bhejein (e.g. `1 2 3 4 5`):", parse_mode=ParseMode.MARKDOWN)
+            await msg.reply_text("❌ Galat OTP! Space lagakar sahi code bhejein:", reply_markup=cancel_kb("m:delmenu"))
             return
         except PhoneCodeExpiredError:
             await clear_pending_state(uid)
-            await msg.reply_text("❌ OTP expire ho gaya! Dobara /login bhejein aur OTP ke beech SPACE lagana mat bhulna.")
+            await msg.reply_text("❌ OTP expire ho gaya! Dobara /login karein aur beech me SPACE zaroor dalna.")
             return
         except Exception as e:
             await clear_pending_state(uid)
             await msg.reply_text(f"❌ Login failed: {e}")
             return
 
-        # Success!
         sess_str = client.session.save()
         aid, ahash = state["api_id"], state["api_hash"]
         await clear_pending_state(uid)
-
         CONFIG["settings"]["api_id"] = aid
         CONFIG["settings"]["api_hash"] = ahash
         CONFIG["settings"]["string_session"] = sess_str
         await save_config()
         await start_userbot_watcher(context.bot)
-
         await msg.reply_text(
-            "🎉 <b>LOGIN SUCCESSFUL!</b>\n\n"
-            "• <b>DB Delete Sync:</b> 🟢 ON ho gaya hai aur MongoDB me save bhi ho gaya!\n"
-            "• Bas ab is Telegram account ko apne <b>Database Channel me Join + Admin</b> bana do.\n\n"
-            "Ab DB Channel me delete karte hi Targets se bhi auto-delete hoga! /panel",
+            "🎉 <b>LOGIN SUCCESSFUL!</b>\n• Auto DB-Delete Sync: 🟢 ON!\n• Is account ko DB Channel me Admin bana dein.",
             parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Panel", callback_data="m:main")]]),
         )
         return
 
@@ -2030,28 +2618,25 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             await client.sign_in(password=txt)
         except Exception as e:
-            await msg.reply_text(f"❌ Galat Password ({e})! Dobara sahi password bhejein ya /cancel karein:")
+            await msg.reply_text(f"❌ Galat Password ({e})! Dobara bhejein:", reply_markup=cancel_kb("m:delmenu"))
             return
 
         sess_str = client.session.save()
         aid, ahash = state["api_id"], state["api_hash"]
         await clear_pending_state(uid)
-
         CONFIG["settings"]["api_id"] = aid
         CONFIG["settings"]["api_hash"] = ahash
         CONFIG["settings"]["string_session"] = sess_str
         await save_config()
         await start_userbot_watcher(context.bot)
-
         await msg.reply_text(
-            "🎉 <b>LOGIN SUCCESSFUL!</b>\n"
-            "• <b>DB Delete Sync:</b> 🟢 ON ho gaya!\n"
-            "• Is account ko apne <b>DB Channel me Admin</b> bana dena. /panel",
+            "🎉 <b>LOGIN SUCCESSFUL!</b>\n• Auto DB-Delete Sync: 🟢 ON!",
             parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Panel", callback_data="m:main")]]),
         )
         return
 
-    # --- Standard Prompts ---
+    # --- Add Chats ---
     if action in ("add_db", "add_target", "set_log"):
         if action == "set_log" and txt == "0":
             CONFIG["settings"]["log_channel_id"] = 0
@@ -2065,13 +2650,13 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
         parsed_cid, _ = parse_chat_or_link(txt) if txt else (None, None)
         chat_ref = fwd_cid or parsed_cid
         if not chat_ref:
-            await msg.reply_text("❌ Channel ki post Forward karein ya sahi ID (`-100...`) bhejein!")
+            await msg.reply_text("❌ Channel ki post Forward karein ya sahi ID (`-100...`) bhejein!", reply_markup=cancel_kb("m:main"))
             return
         try:
             chat = await context.bot.get_chat(chat_ref)
             cid, title = chat.id, chat.title or str(chat.id)
         except Exception as e:
-            await msg.reply_text(f"❌ Bot ko pehle us channel/group me Admin banayein!\nError: {e}")
+            await msg.reply_text(f"❌ Bot ko pehle us channel/group me Admin banayein!\nError: {e}", reply_markup=cancel_kb("m:main"))
             return
 
         PENDING_INPUT.pop(uid, None)
@@ -2097,7 +2682,7 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             target_uid = int(txt)
         except ValueError:
-            await msg.reply_text("❌ Numeric User ID bhejein.")
+            await msg.reply_text("❌ Numeric User ID bhejein.", reply_markup=cancel_kb("m:adm"))
             return
         PENDING_INPUT.pop(uid, None)
         if action == "adm:add" and target_uid not in CONFIG["admins"] and target_uid != OWNER_ID:
@@ -2105,9 +2690,10 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
         elif action == "adm:rem" and target_uid in CONFIG["admins"]:
             CONFIG["admins"].remove(target_uid)
         await save_config()
-        await msg.reply_text("✅ Admins updated! /panel")
+        await msg.reply_text("✅ Admins updated!", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Panel", callback_data="m:main")]]))
         return
 
+    # --- Target Inputs ---
     tid_str = state.get("target_id")
     if tid_str and tid_str in CONFIG["targets"]:
         t = CONFIG["targets"][tid_str]
@@ -2127,6 +2713,9 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
         if action in ("set_hdr", "set_ftr"):
             t["header" if action == "set_hdr" else "footer"] = txt
+            if t.get("caption_mode", "same") == "same":
+                t["caption_mode"] = "custom"
+                CONFIG["settings"]["same_to_same"] = False
             await save_config()
             PENDING_INPUT.pop(uid, None)
             text, mk = build_caption_menu(tid_str)
@@ -2135,13 +2724,13 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
         if action == "add_rep":
             if "|" not in txt:
-                await msg.reply_text("❌ Format: `old | new`")
+                await msg.reply_text("❌ Format: `old | new`", reply_markup=cancel_kb(f"t:r:{tid_str}"))
                 return
             old_w, new_w = txt.split("|", 1)
             t["replacements"][old_w.strip()] = new_w.strip()
             await save_config()
             PENDING_INPUT.pop(uid, None)
-            text, mk = build_target_detail_menu(tid_str)
+            text, mk = build_target_adv_menu(tid_str)
             await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
             return
 
@@ -2152,23 +2741,23 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
                     t[key].append(w)
             await save_config()
             PENDING_INPUT.pop(uid, None)
-            text, mk = build_target_detail_menu(tid_str)
+            text, mk = build_target_adv_menu(tid_str)
             await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
             return
 
         if action == "set_btn":
             if "|" not in txt:
-                await msg.reply_text("❌ Format: `Button Text | https://...`")
+                await msg.reply_text("❌ Format: `Button Text | https://...`", reply_markup=cancel_kb(f"t:c:{tid_str}"))
                 return
             btxt, burl = txt.split("|", 1)
             burl = burl.strip()
             if not (burl.startswith("http://") or burl.startswith("https://") or burl.startswith("tg://")):
-                await msg.reply_text("❌ URL `https://` se shuru hona chahiye!")
+                await msg.reply_text("❌ URL `https://` se shuru hona chahiye!", reply_markup=cancel_kb(f"t:c:{tid_str}"))
                 return
             t["button_text"], t["button_url"] = btxt.strip(), burl
             await save_config()
             PENDING_INPUT.pop(uid, None)
-            text, mk = build_target_detail_menu(tid_str)
+            text, mk = build_caption_menu(tid_str)
             await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
             return
 
@@ -2195,12 +2784,12 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
         link_cid, link_mid = parse_chat_or_link(txt) if txt else (None, None)
         cid, mid = (fwd_cid or link_cid), (fwd_mid or link_mid)
         if not cid or not mid:
-            await msg.reply_text("❌ Start Post link bhejein ya Forward karein!")
+            await msg.reply_text("❌ Start Post link bhejein ya Forward karein!", reply_markup=cancel_kb("m:main"))
             return
         try:
             cid = (await context.bot.get_chat(cid)).id
         except Exception as e:
-            await msg.reply_text(f"❌ Error: {e}")
+            await msg.reply_text(f"❌ Error: {e}", reply_markup=cancel_kb("m:main"))
             return
         PENDING_INPUT[uid] = {
             "action": "batch_end" if action == "batch_start" else "bulk_del_end",
@@ -2208,7 +2797,7 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
             "db_id": cid,
             "start_id": mid,
         }
-        await msg.reply_text("🔗 <b>Step 2/2:</b> Ab <b>End Post</b> link bhejein ya Forward karein:", parse_mode=ParseMode.HTML)
+        await msg.reply_text("🔗 <b>Step 2/2:</b> Ab <b>End Post</b> link bhejein ya Forward karein:", parse_mode=ParseMode.HTML, reply_markup=cancel_kb("m:main"))
         return
 
     if action in ("batch_end", "bulk_del_end"):
@@ -2216,7 +2805,7 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
         link_cid, link_mid = parse_chat_or_link(txt) if txt else (None, None)
         end_mid = fwd_mid or link_mid or (int(txt) if txt.isdigit() else None)
         if not end_mid:
-            await msg.reply_text("❌ End post link ya message number bhejein!")
+            await msg.reply_text("❌ End post link ya message number bhejein!", reply_markup=cancel_kb("m:main"))
             return
 
         db_id, start_id, smart_mode = state["db_id"], state["start_id"], state.get("smart", False)
@@ -2233,7 +2822,7 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("💥 Only Targets", callback_data=f"bdel:t:{db_id}:{start_id}:{end_mid}")],
                     [InlineKeyboardButton("🔥 Targets + DB Channel", callback_data=f"bdel:all:{db_id}:{start_id}:{end_mid}")],
-                    [InlineKeyboardButton("❌ Cancel", callback_data="m:main")],
+                    [InlineKeyboardButton("✖️ Cancel", callback_data="m:main")],
                 ]),
             )
 
@@ -2241,10 +2830,11 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
 # ================= WEB SERVER & MAIN =================
 
 async def health_check(request):
-    return web.Response(text="All-In-One Forward & Sync-Delete Bot Running 24/7!")
+    return web.Response(text="Sync-Forward Pro Bot Running 24/7!")
 
 
 async def main():
+    global BOT_APP_REF
     if not BOT_TOKEN or not OWNER_ID:
         raise ValueError("BOT_TOKEN aur OWNER_ID set karna zaroori hai!")
 
@@ -2269,6 +2859,7 @@ async def main():
         .concurrent_updates(True)
         .build()
     )
+    BOT_APP_REF = app
 
     app.add_handler(CommandHandler(["start", "panel", "help"], cmd_start, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("login", cmd_login, filters=filters.ChatType.PRIVATE))
@@ -2296,7 +2887,7 @@ async def main():
     )
 
     await start_userbot_watcher(app.bot)
-    logger.info("All-In-One Forward & Sync-Delete Bot Started!")
+    logger.info("Sync-Forward Pro Bot Started!")
 
     try:
         await asyncio.Event().wait()
